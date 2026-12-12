@@ -1,0 +1,13 @@
+{
+  "name": "my-platform-web",
+  "private": true,
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @mibbo/web dev",
+    "build": "pnpm --filter @mibbo/web build",
+    "check": "pnpm --filter @mibbo/web check"
+  }
+}
+

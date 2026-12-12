@@ -1,0 +1,5 @@
+# Secrets live only here — never commit the real key.
+.env
+.venv/
+__pycache__/
+*.pyc

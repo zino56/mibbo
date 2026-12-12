@@ -1,0 +1,32 @@
+{
+  "name": "@mibbo/api",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node --enable-source-maps dist/index.js",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "db:migrate": "tsx src/db/migrate.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.6",
+    "@mibbo/contracts": "workspace:*",
+    "@mibbo/core": "workspace:*",
+    "@orpc/contract": "1.16.2",
+    "@orpc/server": "1.16.2",
+    "better-auth": "1.7.28",
+    "hono": "4.13.17",
+    "pg": "8.23.1",
+    "tsx": "4.23.15",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "8.23.1",
+    "typescript": "^5.8.3",
+    "vitest": "5.1.0"
+  }
+}
+
