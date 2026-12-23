@@ -36,6 +36,7 @@ const phase2Contract = {
   bots: {
     list: appContract.bots.list,
     listArchived: appContract.bots.listArchived,
+    create: appContract.bots.create,
   },
   groups: {
     list: appContract.groups.list,
@@ -55,6 +56,10 @@ const phase2Contract = {
     list: appContract.models.list,
   },
   threads: {
+    head: appContract.threads.head,
+    get: appContract.threads.get,
+    messages: appContract.threads.messages,
+    send: appContract.threads.send,
     subscribe: appContract.threads.subscribe,
   },
 };

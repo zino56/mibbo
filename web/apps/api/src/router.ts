@@ -1,3 +1,11 @@
+import { ORPCError } from "@orpc/server";
+import {
+  ensureSeededMaya,
+  listEmployees,
+  toListedBot,
+  toSpaceBot,
+  type EmployeeRow,
+} from "./db/employees.js";
 import {
   createTenant,
   listTenantMembers,
@@ -5,7 +13,10 @@ import {
   renameTenant,
   type TenantMembershipSummary,
 } from "./db/tenants.js";
+import type { AppEnv } from "./env.js";
+import { HttpHermesRuntime, type HermesRuntime } from "./hermes/runtime.js";
 import { os, requireTenant, requireUser } from "./routes/context.js";
+import { createThreadsHandlers } from "./routes/threads.js";
 
 const inFlightProvision = new Map<string, Promise<TenantMembershipSummary[]>>();
 
@@ -31,18 +42,23 @@ async function getOrProvisionTenants(
   return pending;
 }
 
-function toSpaceDto(t: TenantMembershipSummary, index: number) {
+function toSpaceDto(
+  t: TenantMembershipSummary,
+  index: number,
+  employees: EmployeeRow[] = [],
+) {
+  const spaceBots = employees.map(toSpaceBot);
   return {
     id: t.id,
     name: t.name,
     isDefault: index === 0,
-    hasContent: false,
+    hasContent: spaceBots.length > 0,
     canRename: t.role === "owner" || t.role === "admin",
     canDelete: false,
     shared: false,
     hasGuests: false,
-    botCount: 0,
-    bots: [],
+    botCount: spaceBots.length,
+    bots: spaceBots,
     groups: [],
     externalConversations: [],
     botSections: [],
@@ -78,12 +94,37 @@ function buildMeDto(
   };
 }
 
+export interface CreateMibboRouterOptions {
+  env: AppEnv;
+  hermes?: HermesRuntime;
+}
+
 /**
- * Phase 1 & Phase 2 oRPC router.
- * Real PostgreSQL + RLS handlers for auth/me/bootstrap/tenants;
- * minimal empty/idle defaults for Phase 3+ views so @mibbo/web renders cleanly.
+ * Phase 1-3 oRPC router.
+ * Real PostgreSQL + RLS handlers for auth/me/bootstrap/tenants/employees/threads;
+ * minimal empty/idle defaults for unimplemented views so @mibbo/web renders cleanly.
  */
-export function createMibboRouter() {
+export function createMibboRouter(options: CreateMibboRouterOptions) {
+  const { env } = options;
+  const hermes =
+    options.hermes ??
+    new HttpHermesRuntime({
+      baseUrl: env.hermesBaseUrl,
+      apiKey: env.hermesApiKey,
+      isExactDevelopment: env.isExactDevelopment,
+      defaultProfile: env.hermesProfile,
+    });
+
+  const loadActiveEmployees = async (
+    pool: Parameters<typeof listEmployees>[0],
+    userId: string,
+    tenantId: string,
+  ) => {
+    const ctx = { userId, tenantId };
+    await ensureSeededMaya(pool, ctx, env.isExactDevelopment, env.hermesProfile);
+    return listEmployees(pool, ctx);
+  };
+
   const health = os.health.handler(async () => ({
     ok: true as const,
     version: "0.1.0",
@@ -98,16 +139,17 @@ export function createMibboRouter() {
   const bootstrap = os.bootstrap.use(requireUser).handler(async ({ context }) => {
     const tenants = await getOrProvisionTenants(context.pool, context.actor.userId);
     const activeId = context.actor.tenantId ?? tenants[0]!.id;
+    const employees = await loadActiveEmployees(context.pool, context.actor.userId, activeId);
     return {
       me: buildMeDto(context.actor, activeId),
-      bots: [],
+      bots: employees.map(toListedBot),
       groups: [],
       botSections: [],
       archivedBots: [],
       archivedGroups: [],
       thread: null,
       routines: [],
-      spaces: tenants.map(toSpaceDto),
+      spaces: tenants.map((t, idx) => toSpaceDto(t, idx, t.id === activeId ? employees : [])),
       firstBotDue: false,
     };
   });
@@ -116,16 +158,17 @@ export function createMibboRouter() {
     const tenants = await getOrProvisionTenants(context.pool, context.actor.userId);
     const active =
       tenants.find((t) => t.id === context.actor.tenantId) ?? tenants[0]!;
+    const employees = await loadActiveEmployees(context.pool, context.actor.userId, active.id);
     return {
       current: {
         id: active.id,
         name: active.name,
-        bots: [],
+        bots: employees.map(toListedBot),
         groups: [],
         externalConversations: [],
         botSections: [],
       },
-      spaces: tenants.map(toSpaceDto),
+      spaces: tenants.map((t, idx) => toSpaceDto(t, idx, t.id === active.id ? employees : [])),
       firstBotDue: false,
     };
   });
@@ -233,7 +276,17 @@ export function createMibboRouter() {
     recipients: [],
   }));
 
-  const botsList = os.bots.list.use(requireUser).handler(async () => []);
+  const botsList = os.bots.list.use(requireTenant).handler(async ({ context }) => {
+    const employees = await loadActiveEmployees(
+      context.pool,
+      context.actor.userId,
+      context.tenantId,
+    );
+    return employees.map(toListedBot);
+  });
+  const botsCreate = os.bots.create.use(requireTenant).handler(async () => {
+    throw new ORPCError("NOT_IMPLEMENTED", { message: "not available yet" });
+  });
   const botsListArchived = os.bots.listArchived.use(requireUser).handler(async () => []);
   const groupsList = os.groups.list.use(requireUser).handler(async () => []);
   const groupsListArchived = os.groups.listArchived.use(requireUser).handler(async () => []);
@@ -242,8 +295,10 @@ export function createMibboRouter() {
   const connectionsList = os.connections.list.use(requireUser).handler(async () => []);
   const connectionsCatalog = os.connections.catalog.use(requireUser).handler(async () => []);
   const modelsList = os.models.list.use(requireUser).handler(async () => []);
-  const threadsSubscribe = os.threads.subscribe.use(requireUser).handler(async function* () {
-    // No Phase 3+ agent stream events yet.
+  const threads = createThreadsHandlers({
+    hermes,
+    isExactDevelopment: env.isExactDevelopment,
+    hermesProfile: env.hermesProfile,
   });
 
 
@@ -273,6 +328,7 @@ export function createMibboRouter() {
     bots: {
       list: botsList,
       listArchived: botsListArchived,
+      create: botsCreate,
     },
     groups: {
       list: groupsList,
@@ -291,9 +347,7 @@ export function createMibboRouter() {
     models: {
       list: modelsList,
     },
-    threads: {
-      subscribe: threadsSubscribe,
-    },
+    threads,
   };
 }
 

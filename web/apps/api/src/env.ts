@@ -1,5 +1,6 @@
 export interface AppEnv {
   nodeEnv: string;
+  isExactDevelopment: boolean;
   apiPort: number;
   webOrigin: string;
   betterAuthUrl: string;
@@ -13,10 +14,35 @@ export interface AppEnv {
   emailFrom: string;
   resendApiKey: string;
   trustedProxies: string[];
+  hermesBaseUrl: string;
+  hermesApiKey: string;
+  hermesProfile: string;
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+export function validateHermesBaseUrl(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("HERMES_BASE_URL must be a valid URL");
+  }
+  if (parsed.protocol !== "http:") {
+    throw new Error("HERMES_BASE_URL must use http protocol");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("HERMES_BASE_URL must not contain credentials");
+  }
+  if (!LOOPBACK_HOSTS.has(parsed.hostname)) {
+    throw new Error("HERMES_BASE_URL hostname must be 127.0.0.1, localhost, or ::1");
+  }
+  return parsed.origin;
 }
 
 export function loadEnv(source: Record<string, string | undefined> = process.env): AppEnv {
   const nodeEnv = source.NODE_ENV ?? "development";
+  const isExactDevelopment = source.NODE_ENV === "development";
   const webOrigin = source.WEB_ORIGIN ?? "http://localhost:5174";
   const betterAuthUrl = source.BETTER_AUTH_URL ?? webOrigin;
   const betterAuthSecret = source.BETTER_AUTH_SECRET ?? "";
@@ -28,8 +54,10 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
     throw new Error("DATABASE_URL is required");
   }
   const trustedProxiesRaw = source.TRUSTED_PROXIES ?? "127.0.0.1,::1";
+  const hermesBaseUrl = validateHermesBaseUrl(source.HERMES_BASE_URL ?? "http://127.0.0.1:8642");
   return {
     nodeEnv,
+    isExactDevelopment,
     apiPort: Number(source.API_PORT ?? 3001),
     webOrigin,
     betterAuthUrl,
@@ -48,6 +76,9 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean),
+    hermesBaseUrl,
+    hermesApiKey: source.HERMES_API_KEY ?? "",
+    hermesProfile: (source.HERMES_PROFILE ?? "").trim(),
   };
 }
 

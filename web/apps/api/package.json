@@ -8,7 +8,8 @@
     "start": "node --enable-source-maps dist/index.js",
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
-    "db:migrate": "tsx src/db/migrate.ts"
+    "db:migrate": "tsx src/db/migrate.ts",
+    "db:setup-role": "tsx src/db/setup-role.ts"
   },
   "dependencies": {
     "@hono/node-server": "2.1.6",

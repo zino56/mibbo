@@ -25,7 +25,7 @@ create index if not exists "tenant_members_tenant_id_idx" on "tenant_members" ("
 do $$
 begin
   if not exists (select 1 from pg_roles where rolname = 'mibbo_app') then
-    create role mibbo_app with login password 'mibbo_dev_app_pw' nosuperuser nobypassrls nocreatedb nocreaterole noreplication;
+    create role mibbo_app with login nosuperuser nobypassrls nocreatedb nocreaterole noreplication;
   end if;
 end
 $$;

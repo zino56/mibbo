@@ -1,0 +1,467 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import type { ProductEvent, ThreadMessage, ThreadSnapshot } from "@mibbo/contracts";
+import { ORPCError } from "@orpc/server";
+import type { Pool } from "pg";
+import { getEmployeeChatTarget } from "../db/employees.js";
+import { type TenantContext, withTenantTransaction } from "../db/rls.js";
+import { type HermesChatMessage, type HermesRuntime } from "../hermes/runtime.js";
+import { os, requireTenant } from "./context.js";
+
+export const MAX_MESSAGE_LENGTH = 16_000;
+export const MAX_HISTORY_MESSAGES = 40;
+export const CHAT_TIMEOUT_MS = 120_000;
+export const RATE_LIMIT_MAX_SENDS = 20;
+export const RATE_LIMIT_WINDOW_MS = 60_000;
+
+interface StoredMessageRow {
+  id: string;
+  conversation_id: string;
+  seq: number;
+  role: "user" | "bot" | "system";
+  blocks: ThreadMessage["blocks"];
+  author_user_id: string | null;
+  author_name: string | null;
+  run_id: string | null;
+  created_at: Date;
+}
+
+function toThreadMessage(row: StoredMessageRow, botId: string): ThreadMessage {
+  return {
+    id: row.id,
+    threadId: row.conversation_id,
+    seq: row.seq,
+    role: row.role,
+    blocks: row.blocks,
+    ...(row.role === "bot" ? { botId } : {}),
+    ...(row.author_user_id && row.author_name
+      ? { author: { id: row.author_user_id, name: row.author_name } }
+      : {}),
+    ...(row.run_id ? { runId: row.run_id } : {}),
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+function extractPlainText(blocks: ThreadMessage["blocks"]): string {
+  return blocks
+    .filter((b): b is Extract<ThreadMessage["blocks"][number], { kind: "text" }> => b.kind === "text")
+    .map((b) => b.text)
+    .join("\n");
+}
+
+export class ThreadEventBus {
+  private readonly emitter = new EventEmitter();
+  private readonly seqByThread = new Map<string, number>();
+
+  constructor() {
+    this.emitter.setMaxListeners(100);
+  }
+
+  nextSeq(threadId: string, floorSeq = 0): number {
+    const prev = this.seqByThread.get(threadId) ?? 0;
+    const next = Math.max(prev, floorSeq) + 1;
+    this.seqByThread.set(threadId, next);
+    return next;
+  }
+
+  currentCursor(threadId: string, dbSeq: number): number {
+    return Math.max(dbSeq, this.seqByThread.get(threadId) ?? 0);
+  }
+
+  emit(threadId: string, event: ProductEvent): void {
+    this.emitter.emit(threadId, event);
+  }
+
+  subscribe(threadId: string, listener: (event: ProductEvent) => void): () => void {
+    this.emitter.on(threadId, listener);
+    return () => {
+      this.emitter.off(threadId, listener);
+    };
+  }
+}
+
+export class SendRateLimiter {
+  private readonly hits = new Map<string, number[]>();
+
+  check(userId: string, now = Date.now()): void {
+    const cutoff = now - RATE_LIMIT_WINDOW_MS;
+    const recent = (this.hits.get(userId) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= RATE_LIMIT_MAX_SENDS) {
+      throw new ORPCError("TOO_MANY_REQUESTS", {
+        message: "Rate limit exceeded. Please wait before sending more messages.",
+      });
+    }
+    recent.push(now);
+    this.hits.set(userId, recent);
+  }
+}
+
+async function loadRecentMessages(
+  pool: Pool,
+  ctx: TenantContext,
+  conversationId: string,
+  botId: string,
+  limit = MAX_HISTORY_MESSAGES,
+  beforeSeq?: number,
+): Promise<{ messages: ThreadMessage[]; olderCursor: number | null }> {
+  return withTenantTransaction(pool, ctx, async (client) => {
+    const { rows } = await client.query<StoredMessageRow>(
+      `select "id", "conversation_id", "seq", "role", "blocks",
+              "author_user_id", "author_name", "run_id", "created_at"
+       from "messages"
+       where "conversation_id" = $1
+         and ($2::integer is null or "seq" < $2)
+       order by "seq" desc
+       limit $3`,
+      [conversationId, beforeSeq ?? null, limit + 1],
+    );
+    const hasOlder = rows.length > limit;
+    const pageRows = (hasOlder ? rows.slice(0, limit) : rows).reverse();
+    const olderCursor = hasOlder && pageRows[0] ? pageRows[0].seq : null;
+    return {
+      messages: pageRows.map((r) => toThreadMessage(r, botId)),
+      olderCursor,
+    };
+  });
+}
+
+async function appendMessage(
+  pool: Pool,
+  ctx: TenantContext,
+  input: {
+    conversationId: string;
+    role: "user" | "bot" | "system";
+    text: string;
+    authorUserId?: string;
+    authorName?: string;
+    runId?: string;
+  },
+): Promise<{ message: StoredMessageRow; dbSeq: number }> {
+  return withTenantTransaction(pool, ctx, async (client) => {
+    const seqRes = await client.query<{ seq: number }>(
+      `update "conversations"
+       set "seq" = "seq" + 1, "updated_at" = CURRENT_TIMESTAMP
+       where "id" = $1
+       returning "seq"`,
+      [input.conversationId],
+    );
+    const seq = seqRes.rows[0]?.seq;
+    if (seq === undefined) {
+      throw new ORPCError("NOT_FOUND", { message: "Conversation not found." });
+    }
+    const blocks = [{ kind: "text", text: input.text }];
+    const msgRes = await client.query<StoredMessageRow>(
+      `insert into "messages"
+         ("tenant_id", "conversation_id", "seq", "role", "blocks", "author_user_id", "author_name", "run_id")
+       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+       returning "id", "conversation_id", "seq", "role", "blocks",
+                 "author_user_id", "author_name", "run_id", "created_at"`,
+      [
+        ctx.tenantId,
+        input.conversationId,
+        seq,
+        input.role,
+        JSON.stringify(blocks),
+        input.authorUserId ?? null,
+        input.authorName ?? null,
+        input.runId ?? null,
+      ],
+    );
+    return { message: msgRes.rows[0]!, dbSeq: seq };
+  });
+}
+
+export function createThreadsHandlers(deps: {
+  hermes: HermesRuntime;
+  eventBus?: ThreadEventBus;
+  rateLimiter?: SendRateLimiter;
+  isExactDevelopment: boolean;
+  hermesProfile: string;
+}) {
+  const bus = deps.eventBus ?? new ThreadEventBus();
+  const rateLimiter = deps.rateLimiter ?? new SendRateLimiter();
+
+  const resolveTarget = async (
+    pool: Pool,
+    ctx: TenantContext,
+    botId: string | undefined,
+  ) => {
+    if (!botId) {
+      throw new ORPCError("BAD_REQUEST", { message: "botId is required." });
+    }
+    const target = await getEmployeeChatTarget(pool, ctx, botId);
+    if (!target) {
+      throw new ORPCError("NOT_FOUND", { message: "Employee not found." });
+    }
+    return target;
+  };
+
+  const head = os.threads.head.use(requireTenant).handler(async ({ context, input }) => {
+    const ctx = { userId: context.actor.userId, tenantId: context.tenantId };
+    const target = await resolveTarget(context.pool, ctx, input.botId);
+    return {
+      threadId: target.conversationId,
+      cursor: bus.currentCursor(target.conversationId, target.seq),
+    };
+  });
+
+  const get = os.threads.get
+    .use(requireTenant)
+    .handler(async ({ context, input }): Promise<ThreadSnapshot> => {
+      const ctx = { userId: context.actor.userId, tenantId: context.tenantId };
+      const target = await resolveTarget(context.pool, ctx, input.botId);
+      const { messages, olderCursor } = await loadRecentMessages(
+        context.pool,
+        ctx,
+        target.conversationId,
+        target.employeeId,
+      );
+      return {
+        threadId: target.conversationId,
+        cursor: bus.currentCursor(target.conversationId, target.seq),
+        messages,
+        olderCursor,
+        botId: target.employeeId,
+        run: null,
+        activeRuns: [],
+      };
+    });
+
+  const messages = os.threads.messages.use(requireTenant).handler(async ({ context, input }) => {
+    const ctx = { userId: context.actor.userId, tenantId: context.tenantId };
+    const target = await resolveTarget(context.pool, ctx, input.botId);
+    const page = await loadRecentMessages(
+      context.pool,
+      ctx,
+      target.conversationId,
+      target.employeeId,
+      MAX_HISTORY_MESSAGES,
+      input.before,
+    );
+    return {
+      threadId: target.conversationId,
+      messages: page.messages,
+      olderCursor: page.olderCursor,
+    };
+  });
+
+  const send = os.threads.send.use(requireTenant).handler(async ({ context, input }) => {
+    const text = (input.text ?? "").trim();
+    if (!text) {
+      throw new ORPCError("BAD_REQUEST", { message: "Message text is required." });
+    }
+    if (text.length > MAX_MESSAGE_LENGTH) {
+      throw new ORPCError("BAD_REQUEST", {
+        message: `Message exceeds ${MAX_MESSAGE_LENGTH} character limit.`,
+      });
+    }
+
+    const effectiveProfile = deps.hermesProfile.trim();
+    if (!deps.isExactDevelopment && !effectiveProfile) {
+      throw new ORPCError("PRECONDITION_FAILED", {
+        message: "Hermes profile is required outside development mode.",
+      });
+    }
+
+    rateLimiter.check(context.actor.userId);
+
+    const ctx = { userId: context.actor.userId, tenantId: context.tenantId };
+    const target = await resolveTarget(context.pool, ctx, input.botId);
+    const runId = randomUUID();
+
+    const { message: userMsg, dbSeq } = await appendMessage(context.pool, ctx, {
+      conversationId: target.conversationId,
+      role: "user",
+      text,
+      authorUserId: context.actor.userId,
+      authorName: context.actor.name,
+    });
+
+    const userEventSeq = bus.nextSeq(target.conversationId, dbSeq - 1);
+    const createdAt = userMsg.created_at.toISOString();
+
+    bus.emit(target.conversationId, {
+      id: randomUUID(),
+      spaceId: context.tenantId,
+      threadId: target.conversationId,
+      botId: target.employeeId,
+      seq: userEventSeq,
+      type: "thread.message.created",
+      createdAt,
+      payload: {
+        messageId: userMsg.id,
+        role: "user",
+        blocks: userMsg.blocks,
+        author: { id: context.actor.userId, name: context.actor.name },
+      },
+    });
+
+    const runStartSeq = bus.nextSeq(target.conversationId, dbSeq);
+    bus.emit(target.conversationId, {
+      id: randomUUID(),
+      spaceId: context.tenantId,
+      threadId: target.conversationId,
+      botId: target.employeeId,
+      seq: runStartSeq,
+      type: "run.started",
+      runId,
+      createdAt: new Date().toISOString(),
+      payload: {
+        status: "running",
+        userId: context.actor.userId,
+      },
+    });
+
+    // Metadata-only log: never message text, keys, or profile names.
+    console.info(
+      `[chat] send tenant=${context.tenantId} thread=${target.conversationId} run=${runId}`,
+    );
+
+    const { messages: recent } = await loadRecentMessages(
+      context.pool,
+      ctx,
+      target.conversationId,
+      target.employeeId,
+      MAX_HISTORY_MESSAGES,
+    );
+    const hermesMessages: HermesChatMessage[] = recent
+      .filter((m) => m.role === "user" || m.role === "bot")
+      .map((m) => ({
+        role: m.role === "bot" ? ("assistant" as const) : ("user" as const),
+        content: extractPlainText(m.blocks),
+      }))
+      .filter((m) => m.content.length > 0);
+
+    // Stream Hermes reply asynchronously while returning the send receipt immediately.
+    void (async () => {
+      let fullReply = "";
+      try {
+        for await (const delta of deps.hermes.streamChat({
+          profile: target.hermesProfile || effectiveProfile,
+          messages: hermesMessages,
+          timeoutMs: CHAT_TIMEOUT_MS,
+        })) {
+          fullReply += delta;
+          bus.emit(target.conversationId, {
+            id: randomUUID(),
+            spaceId: context.tenantId,
+            threadId: target.conversationId,
+            botId: target.employeeId,
+            seq: bus.nextSeq(target.conversationId),
+            type: "thread.progress",
+            runId,
+            createdAt: new Date().toISOString(),
+            payload: { delta },
+          });
+        }
+
+        const finalText = fullReply || "(empty response)";
+        const { message: botMsg } = await appendMessage(context.pool, ctx, {
+          conversationId: target.conversationId,
+          role: "bot",
+          text: finalText,
+          runId,
+        });
+
+        bus.emit(target.conversationId, {
+          id: randomUUID(),
+          spaceId: context.tenantId,
+          threadId: target.conversationId,
+          botId: target.employeeId,
+          seq: bus.nextSeq(target.conversationId, botMsg.seq - 1),
+          type: "thread.message.created",
+          runId,
+          createdAt: botMsg.created_at.toISOString(),
+          payload: {
+            messageId: botMsg.id,
+            role: "bot",
+            blocks: botMsg.blocks,
+          },
+        });
+
+        bus.emit(target.conversationId, {
+          id: randomUUID(),
+          spaceId: context.tenantId,
+          threadId: target.conversationId,
+          botId: target.employeeId,
+          seq: bus.nextSeq(target.conversationId),
+          type: "run.completed",
+          runId,
+          createdAt: new Date().toISOString(),
+          payload: { status: "completed" },
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Hermes request failed.";
+        console.warn(
+          `[chat] failed tenant=${context.tenantId} thread=${target.conversationId} run=${runId}`,
+        );
+        bus.emit(target.conversationId, {
+          id: randomUUID(),
+          spaceId: context.tenantId,
+          threadId: target.conversationId,
+          botId: target.employeeId,
+          seq: bus.nextSeq(target.conversationId),
+          type: "run.failed",
+          runId,
+          createdAt: new Date().toISOString(),
+          payload: { status: "failed", error: message },
+        });
+      }
+    })();
+
+    return {
+      taskId: runId,
+      runId,
+      seq: userEventSeq,
+    };
+  });
+
+  const subscribe = os.threads.subscribe.use(requireTenant).handler(async function* ({
+    context,
+    input,
+  }) {
+    const ctx = { userId: context.actor.userId, tenantId: context.tenantId };
+    const target = await resolveTarget(context.pool, ctx, input.botId);
+
+    const queue: ProductEvent[] = [];
+    let notify: (() => void) | null = null;
+    const push = (event: ProductEvent) => {
+      queue.push(event);
+      const wake = notify;
+      notify = null;
+      wake?.();
+    };
+
+    const unsubscribe = bus.subscribe(target.conversationId, push);
+    const heartbeatTimer = setInterval(() => {
+      push({
+        id: randomUUID(),
+        spaceId: context.tenantId,
+        threadId: target.conversationId,
+        botId: target.employeeId,
+        seq: 0,
+        type: "heartbeat",
+        createdAt: new Date().toISOString(),
+        payload: {},
+      });
+    }, 15_000);
+
+    try {
+      while (!context.signal?.aborted) {
+        while (queue.length > 0) {
+          yield queue.shift()!;
+        }
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+          context.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+    } finally {
+      clearInterval(heartbeatTimer);
+      unsubscribe();
+    }
+  });
+
+  return { head, get, messages, send, subscribe };
+}
+

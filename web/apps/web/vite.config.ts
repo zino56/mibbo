@@ -4,6 +4,11 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
+const allowedHosts = (process.env.VITE_ALLOWED_HOSTS ?? "")
+  .split(",")
+  .map((host) => host.trim())
+  .filter(Boolean);
+
 export default defineConfig({
   define: {
     "import.meta.env.MIBBO_BUILD": JSON.stringify(""),
@@ -15,6 +20,7 @@ export default defineConfig({
     tailwindcss(),
   ],
   server: {
+    allowedHosts,
     proxy: {
       "/api": {
         target: "http://127.0.0.1:3001",

@@ -35,9 +35,9 @@ export function signupRequiresEmailVerification(response: unknown): boolean {
 export const SIGNUPS_ENABLED_VALUES = ["true", "false", "1", "0"] as const;
 
 export function signupsOpen(enabled: string | undefined): boolean {
-  if (enabled === undefined) return true;
+  if (enabled === undefined) return false;
   const value = enabled.trim().toLowerCase();
-  return value !== "false" && value !== "0";
+  return value === "true" || value === "1";
 }
 
 export function signupPolicyFromEnv(input: {

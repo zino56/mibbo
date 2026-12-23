@@ -6,12 +6,24 @@ import { verifyRoleEnforcesRls, withTenantTransaction } from "./db/rls.js";
 import { createEmailSender, type AuthEmailMessage } from "./email.js";
 import { loadEnv } from "./env.js";
 
-const OWNER_DB_URL =
-  process.env.MIGRATION_DATABASE_URL ??
-  "postgresql://mibbo_owner:mibbo_dev_owner_pw@127.0.0.1:5432/mibbo";
+const OWNER_DB_URL = process.env.MIGRATION_DATABASE_URL;
+const APP_DB_PASSWORD = process.env.MIBBO_APP_DB_PASSWORD;
 const APP_DB_URL =
   process.env.DATABASE_URL ??
-  "postgresql://mibbo_app:mibbo_dev_app_pw@127.0.0.1:5432/mibbo";
+  (APP_DB_PASSWORD
+    ? `postgresql://mibbo_app:${encodeURIComponent(APP_DB_PASSWORD)}@127.0.0.1:5432/mibbo`
+    : undefined);
+
+if (!OWNER_DB_URL) {
+  throw new Error(
+    "MIGRATION_DATABASE_URL environment variable is required to run security.test.ts",
+  );
+}
+if (!APP_DB_URL) {
+  throw new Error(
+    "DATABASE_URL or MIBBO_APP_DB_PASSWORD environment variable is required to run security.test.ts",
+  );
+}
 
 function extractCookieHeader(res: Response): string {
   const raw = res.headers.getSetCookie?.() ?? [];
@@ -474,6 +486,40 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
       infoSpy.mockRestore();
       errorSpy.mockRestore();
     }
+  });
+
+  it("15. SIGNUPS_ENABLED defaults to false and blocks uninvited signup with 403", async () => {
+    const closedEnv = loadEnv({
+      NODE_ENV: "test",
+      DATABASE_URL: APP_DB_URL,
+      BETTER_AUTH_URL: "http://localhost:5174",
+      WEB_ORIGIN: "http://localhost:5174",
+      BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0001",
+      AUTH_RATE_LIMIT_ENABLED: "false",
+      REQUIRE_EMAIL_VERIFICATION: "false",
+      EMAIL_PROVIDER: "console",
+    });
+    const { app: closedApp } = createApp({
+      env: closedEnv,
+      pool: appPool,
+      checkBreachedPasswords: false,
+      sendEmail: async () => undefined,
+    });
+    const capRes = await closedApp.request("http://localhost:5174/api/auth/capabilities");
+    expect(capRes.status).toBe(200);
+    const capBody = (await capRes.json()) as { registrationOpen: boolean };
+    expect(capBody.registrationOpen).toBe(false);
+
+    const regRes = await closedApp.request("http://localhost:5174/api/auth/sign-up/email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "blocked@example.com",
+        password: "StrongPassword123!",
+        name: "Blocked",
+      }),
+    });
+    expect(regRes.status).toBe(403);
   });
 });
 

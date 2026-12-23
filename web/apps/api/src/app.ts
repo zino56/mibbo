@@ -1,4 +1,5 @@
 import type { AuthCapabilities } from "@mibbo/contracts";
+import { signupsOpen } from "@mibbo/core";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { Pool } from "pg";
@@ -63,7 +64,7 @@ export function createApp({
 
   // Capabilities endpoint read by @mibbo/web auth UI (matches authCapabilitiesSchema)
   app.get("/api/auth/capabilities", (c) => {
-    const registrationOpen = env.signupsEnabled !== "false" && env.signupsEnabled !== "0";
+    const registrationOpen = signupsOpen(env.signupsEnabled);
     const capabilities: AuthCapabilities = {
       sso: null,
       providers: [],
@@ -137,7 +138,7 @@ export function createApp({
     return c.json(updated);
   });
 
-  const router = createMibboRouter();
+  const router = createMibboRouter({ env });
   mountRpcRoute(app, router, resolveSession, pool, env);
 
   return { app, auth };
