@@ -1,6 +1,7 @@
 import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.js";
+import { claimConversationHermesSessionId } from "./db/employees.js";
 import { runMigrations } from "./db/migrate.js";
 import { createPgPool } from "./db/pool.js";
 import { withTenantTransaction } from "./db/rls.js";
@@ -343,6 +344,15 @@ describe.skipIf(!OWNER_DB_URL || !APP_DB_URL)("Chat RLS, Maya seeding & threads 
       body: JSON.stringify({ json: { name: "Bob", color: "#000000" } }),
     });
     expect(createBotRes.status).toBe(501);
+
+    // Concurrent session claim: only one winner, both receive the same session id
+    const ctxA = { userId: bootABody.json.me.userId, tenantId: bootABody.json.me.spaceId };
+    const [claim1, claim2] = await Promise.all([
+      claimConversationHermesSessionId(appPool, ctxA, maya!.threadId, "sess-race-1"),
+      claimConversationHermesSessionId(appPool, ctxA, maya!.threadId, "sess-race-2"),
+    ]);
+    expect([claim1.won, claim2.won].filter(Boolean)).toHaveLength(1);
+    expect(claim1.sessionId).toBe(claim2.sessionId);
   });
 });
 

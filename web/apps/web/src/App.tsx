@@ -95,6 +95,9 @@ const AdminDefaultsPage = lazyComponent(() =>
 const AdminPage = lazyComponent(() =>
   import("./pages/auth/AdminPage").then((module) => module.AdminPage),
 );
+const AdminHermesPage = lazyComponent(() =>
+  import("./pages/auth/AdminHermesPage").then((module) => module.AdminHermesPage),
+);
 const AdminPluginsPage = lazyComponent(() =>
   import("./pages/plugins/AdminPluginsPage").then((module) => module.AdminPluginsPage),
 );
@@ -382,6 +385,16 @@ function SessionApp() {
               <Route
                 path="/admin"
                 element={user ? <AdminPage /> : <Navigate to="/sign-in?next=/admin" replace />}
+              />
+              <Route
+                path="/admin/hermes"
+                element={
+                  user ? (
+                    <AdminHermesPage />
+                  ) : (
+                    <Navigate to="/sign-in?next=/admin/hermes" replace />
+                  )
+                }
               />
               <Route
                 path="/admin/plugins"

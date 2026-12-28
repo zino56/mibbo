@@ -13,12 +13,16 @@ import { healthRoutes } from "./http/health.js";
 import { handleHttpError } from "./http/rpc-errors.js";
 import { mountRpcRoute } from "./http/rpc-route.js";
 import { createMibboRouter } from "./router.js";
+import { HermesControlAdapter } from "./hermes/control-adapter.js";
+import { HermesGatewayClient } from "./hermes/gateway-client.js";
+import { hermesAdminRoutes } from "./routes/hermes-admin.js";
 
 export interface CreateAppOptions {
   env: AppEnv;
   pool: Pool;
   sendEmail?: EmailSender;
   checkBreachedPasswords?: boolean;
+  controlAdapter?: HermesControlAdapter;
 }
 
 export function createApp({
@@ -26,6 +30,7 @@ export function createApp({
   pool,
   sendEmail = createEmailSender(env),
   checkBreachedPasswords,
+  controlAdapter,
 }: CreateAppOptions): { app: Hono; auth: MibboAuth } {
   const app = new Hono();
   const auth = createMibboAuth({
@@ -137,6 +142,19 @@ export function createApp({
     );
     return c.json(updated);
   });
+
+  const adapter =
+    controlAdapter ??
+    new HermesControlAdapter({
+      gateway: new HermesGatewayClient({
+        baseUrl: env.hermesBaseUrl,
+        apiKey: env.hermesApiKey,
+        isExactDevelopment: env.isExactDevelopment,
+        defaultProfile: env.hermesProfile,
+      }),
+    });
+
+  app.route("/", hermesAdminRoutes(resolveSession, adapter));
 
   const router = createMibboRouter({ env });
   mountRpcRoute(app, router, resolveSession, pool, env);

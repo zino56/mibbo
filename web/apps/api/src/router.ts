@@ -67,15 +67,17 @@ function toSpaceDto(
 
 function buildMeDto(
   actor: { userId: string; email: string; name: string },
-  activeTenantId: string,
+  activeTenant: TenantMembershipSummary,
 ) {
+  const isOwner = activeTenant.role === "owner";
+  const isAdmin = isOwner || activeTenant.role === "admin";
   return {
     userId: actor.userId,
     email: actor.email,
     name: actor.name,
-    spaceId: activeTenantId,
-    isDeploymentOwner: false,
-    isAdmin: false,
+    spaceId: activeTenant.id,
+    isDeploymentOwner: isOwner,
+    isAdmin,
     needsModel: false,
     defaultProvider: null,
     defaultModel: null,
@@ -132,16 +134,18 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
 
   const me = os.me.use(requireUser).handler(async ({ context }) => {
     const tenants = await getOrProvisionTenants(context.pool, context.actor.userId);
-    const activeId = context.actor.tenantId ?? tenants[0]!.id;
-    return buildMeDto(context.actor, activeId);
+    const active =
+      tenants.find((t) => t.id === context.actor.tenantId) ?? tenants[0]!;
+    return buildMeDto(context.actor, active);
   });
 
   const bootstrap = os.bootstrap.use(requireUser).handler(async ({ context }) => {
     const tenants = await getOrProvisionTenants(context.pool, context.actor.userId);
-    const activeId = context.actor.tenantId ?? tenants[0]!.id;
-    const employees = await loadActiveEmployees(context.pool, context.actor.userId, activeId);
+    const active =
+      tenants.find((t) => t.id === context.actor.tenantId) ?? tenants[0]!;
+    const employees = await loadActiveEmployees(context.pool, context.actor.userId, active.id);
     return {
-      me: buildMeDto(context.actor, activeId),
+      me: buildMeDto(context.actor, active),
       bots: employees.map(toListedBot),
       groups: [],
       botSections: [],
@@ -149,7 +153,7 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
       archivedGroups: [],
       thread: null,
       routines: [],
-      spaces: tenants.map((t, idx) => toSpaceDto(t, idx, t.id === activeId ? employees : [])),
+      spaces: tenants.map((t, idx) => toSpaceDto(t, idx, t.id === active.id ? employees : [])),
       firstBotDue: false,
     };
   });

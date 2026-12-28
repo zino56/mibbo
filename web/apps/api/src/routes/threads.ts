@@ -3,9 +3,14 @@ import { EventEmitter } from "node:events";
 import type { ProductEvent, ThreadMessage, ThreadSnapshot } from "@mibbo/contracts";
 import { ORPCError } from "@orpc/server";
 import type { Pool } from "pg";
-import { getEmployeeChatTarget } from "../db/employees.js";
+import {
+  claimConversationHermesSessionId,
+  clearConversationHermesSessionId,
+  getConversationHermesSessionId,
+  getEmployeeChatTarget,
+} from "../db/employees.js";
 import { type TenantContext, withTenantTransaction } from "../db/rls.js";
-import { type HermesChatMessage, type HermesRuntime } from "../hermes/runtime.js";
+import { HermesError, type HermesChatMessage, type HermesRuntime } from "../hermes/runtime.js";
 import { os, requireTenant } from "./context.js";
 
 export const MAX_MESSAGE_LENGTH = 16_000;
@@ -180,6 +185,66 @@ export function createThreadsHandlers(deps: {
 }) {
   const bus = deps.eventBus ?? new ThreadEventBus();
   const rateLimiter = deps.rateLimiter ?? new SendRateLimiter();
+  const inFlightSessionCreate = new Map<string, Promise<string | null>>();
+
+  const ensureHermesSession = async (
+    pool: Pool,
+    ctx: TenantContext,
+    conversationId: string,
+    profile: string,
+    initialSessionId: string | null,
+  ): Promise<string | null> => {
+    if (initialSessionId) return initialSessionId;
+    if (!deps.hermes.createSession) return null;
+
+    const existingPromise = inFlightSessionCreate.get(conversationId);
+    if (existingPromise) return existingPromise;
+
+    const pending = (async (): Promise<string | null> => {
+      const dbExisting = await getConversationHermesSessionId(pool, ctx, conversationId);
+      if (dbExisting) return dbExisting;
+
+      let candidateId: string;
+      try {
+        const created = await deps.hermes.createSession!({
+          profile,
+          title: `Mibbo ${conversationId.slice(0, 8)}`,
+        });
+        candidateId = created.id;
+      } catch (err) {
+        if (err instanceof HermesError && err.statusCode === 404) {
+          const supported = deps.hermes.supportsSessions
+            ? await deps.hermes.supportsSessions(profile).catch(() => false)
+            : false;
+          if (!supported) {
+            console.warn(
+              `[chat] session-api-unsupported tenant=${ctx.tenantId} thread=${conversationId}`,
+            );
+            return null;
+          }
+        }
+        throw err;
+      }
+
+      const claimed = await claimConversationHermesSessionId(
+        pool,
+        ctx,
+        conversationId,
+        candidateId,
+      );
+      if (!claimed.won && deps.hermes.deleteSession) {
+        await deps.hermes
+          .deleteSession({ profile, sessionId: candidateId })
+          .catch(() => undefined);
+      }
+      return claimed.sessionId;
+    })().finally(() => {
+      inFlightSessionCreate.delete(conversationId);
+    });
+
+    inFlightSessionCreate.set(conversationId, pending);
+    return pending;
+  };
 
   const resolveTarget = async (
     pool: Pool,
@@ -335,24 +400,98 @@ export function createThreadsHandlers(deps: {
     // Stream Hermes reply asynchronously while returning the send receipt immediately.
     void (async () => {
       let fullReply = "";
+      const profile = target.hermesProfile || effectiveProfile;
+      const emitDelta = (delta: string) => {
+        fullReply += delta;
+        bus.emit(target.conversationId, {
+          id: randomUUID(),
+          spaceId: context.tenantId,
+          threadId: target.conversationId,
+          botId: target.employeeId,
+          seq: bus.nextSeq(target.conversationId),
+          type: "thread.progress",
+          runId,
+          createdAt: new Date().toISOString(),
+          payload: { delta },
+        });
+      };
+
       try {
-        for await (const delta of deps.hermes.streamChat({
-          profile: target.hermesProfile || effectiveProfile,
-          messages: hermesMessages,
-          timeoutMs: CHAT_TIMEOUT_MS,
-        })) {
-          fullReply += delta;
-          bus.emit(target.conversationId, {
-            id: randomUUID(),
-            spaceId: context.tenantId,
-            threadId: target.conversationId,
-            botId: target.employeeId,
-            seq: bus.nextSeq(target.conversationId),
-            type: "thread.progress",
-            runId,
-            createdAt: new Date().toISOString(),
-            payload: { delta },
-          });
+        let usedSessionStream = false;
+        if (deps.hermes.createSession && deps.hermes.streamSessionChat) {
+          let sessionId = await ensureHermesSession(
+            context.pool,
+            ctx,
+            target.conversationId,
+            profile,
+            target.hermesSessionId,
+          );
+
+          if (sessionId) {
+            try {
+              for await (const delta of deps.hermes.streamSessionChat({
+                profile,
+                sessionId,
+                message: text,
+                timeoutMs: CHAT_TIMEOUT_MS,
+              })) {
+                emitDelta(delta);
+              }
+              usedSessionStream = true;
+            } catch (err) {
+              if (!(err instanceof HermesError && err.statusCode === 404) || fullReply.length > 0) {
+                throw err;
+              }
+              const supported = deps.hermes.supportsSessions
+                ? await deps.hermes.supportsSessions(profile).catch(() => false)
+                : true;
+              if (!supported) {
+                console.warn(
+                  `[chat] session-api-unsupported tenant=${context.tenantId} thread=${target.conversationId} run=${runId}`,
+                );
+              } else {
+                // Bounded recovery: clear stale session id and recreate exactly once
+                console.warn(
+                  `[chat] session-missing tenant=${context.tenantId} thread=${target.conversationId} run=${runId} action=recreate`,
+                );
+                await clearConversationHermesSessionId(
+                  context.pool,
+                  ctx,
+                  target.conversationId,
+                  sessionId,
+                );
+                sessionId = await ensureHermesSession(
+                  context.pool,
+                  ctx,
+                  target.conversationId,
+                  profile,
+                  null,
+                );
+                if (!sessionId) {
+                  throw new HermesError("Failed to recreate Hermes session.", 502);
+                }
+                for await (const delta of deps.hermes.streamSessionChat({
+                  profile,
+                  sessionId,
+                  message: text,
+                  timeoutMs: CHAT_TIMEOUT_MS,
+                })) {
+                  emitDelta(delta);
+                }
+                usedSessionStream = true;
+              }
+            }
+          }
+        }
+
+        if (!usedSessionStream) {
+          for await (const delta of deps.hermes.streamChat({
+            profile,
+            messages: hermesMessages,
+            timeoutMs: CHAT_TIMEOUT_MS,
+          })) {
+            emitDelta(delta);
+          }
         }
 
         const finalText = fullReply || "(empty response)";

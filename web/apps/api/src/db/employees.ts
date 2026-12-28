@@ -17,6 +17,7 @@ export interface EmployeeChatTarget {
   employeeId: string;
   conversationId: string;
   hermesProfile: string;
+  hermesSessionId: string | null;
   seq: number;
 }
 
@@ -80,10 +81,11 @@ export async function getEmployeeChatTarget(
       employee_id: string;
       conversation_id: string;
       hermes_profile: string;
+      hermes_session_id: string | null;
       seq: number;
     }>(
       `select e."id" as "employee_id", c."id" as "conversation_id",
-              e."hermes_profile", c."seq"
+              e."hermes_profile", c."hermes_session_id", c."seq"
        from "employees" e
        join "conversations" c
          on c."tenant_id" = e."tenant_id" and c."employee_id" = e."id"
@@ -96,8 +98,76 @@ export async function getEmployeeChatTarget(
       employeeId: row.employee_id,
       conversationId: row.conversation_id,
       hermesProfile: row.hermes_profile,
+      hermesSessionId: row.hermes_session_id,
       seq: row.seq,
     };
+  });
+}
+
+export async function getConversationHermesSessionId(
+  pool: Pool,
+  ctx: TenantContext,
+  conversationId: string,
+): Promise<string | null> {
+  return withTenantTransaction(pool, ctx, async (client) => {
+    const { rows } = await client.query<{ hermes_session_id: string | null }>(
+      `select "hermes_session_id" from "conversations" where "id" = $1`,
+      [conversationId],
+    );
+    return rows[0]?.hermes_session_id ?? null;
+  });
+}
+
+/**
+ * Atomically claims `hermes_session_id` only if still NULL, using a transaction-scoped
+ * PostgreSQL advisory lock + conditional UPDATE so concurrent requests or multiple API
+ * instances can never overwrite an existing session.
+ */
+export async function claimConversationHermesSessionId(
+  pool: Pool,
+  ctx: TenantContext,
+  conversationId: string,
+  candidateSessionId: string,
+): Promise<{ sessionId: string; won: boolean }> {
+  return withTenantTransaction(pool, ctx, async (client) => {
+    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [conversationId]);
+
+    const updated = await client.query<{ hermes_session_id: string }>(
+      `update "conversations"
+       set "hermes_session_id" = $1, "updated_at" = CURRENT_TIMESTAMP
+       where "id" = $2 and "hermes_session_id" is null
+       returning "hermes_session_id"`,
+      [candidateSessionId, conversationId],
+    );
+    if (updated.rows[0]?.hermes_session_id) {
+      return { sessionId: updated.rows[0].hermes_session_id, won: true };
+    }
+
+    const existing = await client.query<{ hermes_session_id: string | null }>(
+      `select "hermes_session_id" from "conversations" where "id" = $1`,
+      [conversationId],
+    );
+    const winner = existing.rows[0]?.hermes_session_id;
+    if (!winner) {
+      throw new Error("Conversation not found while claiming Hermes session.");
+    }
+    return { sessionId: winner, won: false };
+  });
+}
+
+export async function clearConversationHermesSessionId(
+  pool: Pool,
+  ctx: TenantContext,
+  conversationId: string,
+  expectedSessionId: string,
+): Promise<void> {
+  await withTenantTransaction(pool, ctx, async (client) => {
+    await client.query(
+      `update "conversations"
+       set "hermes_session_id" = null, "updated_at" = CURRENT_TIMESTAMP
+       where "id" = $1 and "hermes_session_id" = $2`,
+      [conversationId, expectedSessionId],
+    );
   });
 }
 
