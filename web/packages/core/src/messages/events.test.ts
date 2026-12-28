@@ -295,6 +295,25 @@ describe("projectMessages", () => {
     expect(messages[1]?.blocks[0]).toEqual({ kind: "progress", text: "Lisbon" });
   });
 
+  it("keeps the stored message seq from a durable event payload", () => {
+    const messages = projectMessages([
+      {
+        id: "e1",
+        threadId: "t1",
+        seq: 7,
+        type: "thread.message.created",
+        payload: {
+          messageId: "m1",
+          seq: 2,
+          role: "user",
+          blocks: [{ kind: "text", text: "hi" }],
+        },
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]);
+    expect(messages[0]).toMatchObject({ id: "m1", seq: 2, role: "user" });
+  });
+
   it("drops streaming tokens once the completed message is durable", () => {
     const messages = projectMessages([
       {

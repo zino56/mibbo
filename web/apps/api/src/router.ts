@@ -13,7 +13,7 @@ import {
   renameTenant,
   type TenantMembershipSummary,
 } from "./db/tenants.js";
-import type { AppEnv } from "./env.js";
+import { type AppEnv, isDeploymentOperator } from "./env.js";
 import { HttpHermesRuntime, type HermesRuntime } from "./hermes/runtime.js";
 import { os, requireTenant, requireUser } from "./routes/context.js";
 import { createThreadsHandlers } from "./routes/threads.js";
@@ -66,18 +66,21 @@ function toSpaceDto(
 }
 
 function buildMeDto(
-  actor: { userId: string; email: string; name: string },
+  actor: { userId: string; email: string; name: string; emailVerified?: boolean },
   activeTenant: TenantMembershipSummary,
+  env: Pick<AppEnv, "deploymentOperatorEmails" | "nodeEnv">,
 ) {
-  const isOwner = activeTenant.role === "owner";
-  const isAdmin = isOwner || activeTenant.role === "admin";
+  const isOperator = isDeploymentOperator(actor.email, env.deploymentOperatorEmails, {
+    emailVerified: actor.emailVerified ?? false,
+    requireVerified: env.nodeEnv === "production",
+  });
   return {
     userId: actor.userId,
     email: actor.email,
     name: actor.name,
     spaceId: activeTenant.id,
-    isDeploymentOwner: isOwner,
-    isAdmin,
+    isDeploymentOwner: isOperator,
+    isAdmin: isOperator,
     needsModel: false,
     defaultProvider: null,
     defaultModel: null,
@@ -136,7 +139,7 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
     const tenants = await getOrProvisionTenants(context.pool, context.actor.userId);
     const active =
       tenants.find((t) => t.id === context.actor.tenantId) ?? tenants[0]!;
-    return buildMeDto(context.actor, active);
+    return buildMeDto(context.actor, active, env);
   });
 
   const bootstrap = os.bootstrap.use(requireUser).handler(async ({ context }) => {
@@ -145,7 +148,7 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
       tenants.find((t) => t.id === context.actor.tenantId) ?? tenants[0]!;
     const employees = await loadActiveEmployees(context.pool, context.actor.userId, active.id);
     return {
-      me: buildMeDto(context.actor, active),
+      me: buildMeDto(context.actor, active, env),
       bots: employees.map(toListedBot),
       groups: [],
       botSections: [],
@@ -299,6 +302,22 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
   const connectionsList = os.connections.list.use(requireUser).handler(async () => []);
   const connectionsCatalog = os.connections.catalog.use(requireUser).handler(async () => []);
   const modelsList = os.models.list.use(requireUser).handler(async () => []);
+  const onboardingFirstBot = os.onboarding.firstBot
+    .use(requireUser)
+    .handler(async ({ context }) => {
+      const tenants = await getOrProvisionTenants(context.pool, context.actor.userId);
+      const active =
+        tenants.find((t) => t.id === context.actor.tenantId) ?? tenants[0]!;
+      const employees = await loadActiveEmployees(context.pool, context.actor.userId, active.id);
+      return { botId: employees[0]?.id ?? null };
+    });
+  const onboardingOk = async () => ({ ok: true as const });
+  const onboardingSignupSurvey = os.onboarding.signupSurvey.use(requireUser).handler(onboardingOk);
+  const onboardingStart = os.onboarding.start.use(requireUser).handler(onboardingOk);
+  const onboardingPromptFocus = os.onboarding.promptFocus.use(requireUser).handler(onboardingOk);
+  const onboardingChoose = os.onboarding.choose.use(requireUser).handler(onboardingOk);
+  const onboardingDismissFocus = os.onboarding.dismissFocus.use(requireUser).handler(onboardingOk);
+  const onboardingAppConnected = os.onboarding.appConnected.use(requireUser).handler(onboardingOk);
   const threads = createThreadsHandlers({
     hermes,
     isExactDevelopment: env.isExactDevelopment,
@@ -350,6 +369,15 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
     },
     models: {
       list: modelsList,
+    },
+    onboarding: {
+      signupSurvey: onboardingSignupSurvey,
+      firstBot: onboardingFirstBot,
+      start: onboardingStart,
+      promptFocus: onboardingPromptFocus,
+      choose: onboardingChoose,
+      dismissFocus: onboardingDismissFocus,
+      appConnected: onboardingAppConnected,
     },
     threads,
   };

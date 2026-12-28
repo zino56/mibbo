@@ -141,11 +141,13 @@ describe("HermesControlAdapter (Phase 1)", () => {
     expect(chunks.join("")).toBe("Session reply!");
   });
 
-  it("enforces CLI allowlist, argument validation, and operator authorization", async () => {
-    const calls: Array<{ bin: string; args: readonly string[] }> = [];
+  it("enforces CLI allowlist, minimal env, and operator authorization", async () => {
+    const calls: Array<{ bin: string; args: readonly string[]; env: NodeJS.ProcessEnv }> = [];
+    process.env.HERMES_API_KEY = "do-not-pass-to-cli";
     const cli = new HermesCliManager({
-      runner: async (bin, args) => {
-        calls.push({ bin, args });
+      hermesHome: "/data/home/.hermes",
+      runner: async (bin, args, options) => {
+        calls.push({ bin, args, env: options.env });
         if (args[0] === "gateway") return { stdout: "Gateway is running (PID 123)\n", stderr: "" };
         if (args[0] === "config") return { stdout: "Config OK\n", stderr: "" };
         if (args[0] === "profile") return { stdout: "default\nmaya\n", stderr: "" };
@@ -158,8 +160,8 @@ describe("HermesControlAdapter (Phase 1)", () => {
     ).rejects.toThrow("Operator authorization required.");
 
     await expect(
-      cli.runAllowlisted("gateway.status", { userId: "u1", tenantRole: "owner" }, ["bad;arg"]),
-    ).rejects.toThrow("Invalid Hermes CLI argument.");
+      cli.runAllowlisted("bad.cmd" as never, { userId: "u1", tenantRole: "owner" }),
+    ).rejects.toThrow("Disallowed Hermes CLI command.");
 
     const summary = await cli.getReadOnlySummary({ userId: "u1", tenantRole: "owner" });
     expect(summary).toEqual({
@@ -169,6 +171,8 @@ describe("HermesControlAdapter (Phase 1)", () => {
       profilesCount: 2,
     });
     expect(calls).toHaveLength(3);
+    expect(calls[0]?.env.HERMES_HOME).toBe("/data/home/.hermes");
+    expect(calls[0]?.env.HERMES_API_KEY).toBeUndefined();
   });
 
   it("gates /api/admin/hermes/overview to owner/admin and omits secrets", async () => {
@@ -186,28 +190,44 @@ describe("HermesControlAdapter (Phase 1)", () => {
     });
     const adapter = new HermesControlAdapter({ gateway: gw, cli });
 
-    let currentActor: { userId: string; tenantId: string; tenantRole: "owner" | "admin" | "member" } | null =
-      null;
+    let currentActor: {
+      userId: string;
+      email: string;
+      emailVerified: boolean;
+      tenantId: string;
+      tenantRole: "owner" | "admin" | "member";
+    } | null = null;
 
     const app = hermesAdminRoutes(
       (async () =>
         currentActor
           ? {
-              actor: { ...currentActor, email: "a@example.com", name: "Admin" },
+              actor: { ...currentActor, name: "Admin" },
               sessionId: "s1",
             }
           : null) as never,
       adapter,
+      { deploymentOperatorEmails: ["operator@example.com"], nodeEnv: "production" },
     );
 
     const unauth = await app.request("http://localhost/api/admin/hermes/overview");
     expect(unauth.status).toBe(401);
 
-    currentActor = { userId: "u2", tenantId: "t1", tenantRole: "member" };
-    const forbidden = await app.request("http://localhost/api/admin/hermes/overview");
-    expect(forbidden.status).toBe(403);
+    currentActor = { userId: "u2", email: "member@example.com", emailVerified: true, tenantId: "t1", tenantRole: "member" };
+    const forbiddenMember = await app.request("http://localhost/api/admin/hermes/overview");
+    expect(forbiddenMember.status).toBe(403);
 
-    currentActor = { userId: "u1", tenantId: "t1", tenantRole: "owner" };
+    // Tenant owner who is NOT a deployment operator must also be rejected (403)
+    currentActor = { userId: "u3", email: "tenant-owner@example.com", emailVerified: true, tenantId: "t1", tenantRole: "owner" };
+    const forbiddenTenantOwner = await app.request("http://localhost/api/admin/hermes/overview");
+    expect(forbiddenTenantOwner.status).toBe(403);
+
+    // Unverified operator email in production must be rejected (403)
+    currentActor = { userId: "u4", email: "operator@example.com", emailVerified: false, tenantId: "t1", tenantRole: "owner" };
+    const forbiddenUnverified = await app.request("http://localhost/api/admin/hermes/overview");
+    expect(forbiddenUnverified.status).toBe(403);
+
+    currentActor = { userId: "u1", email: "operator@example.com", emailVerified: true, tenantId: "t1", tenantRole: "owner" };
     const okRes = await app.request("http://localhost/api/admin/hermes/overview");
     expect(okRes.status).toBe(200);
     const body = (await okRes.json()) as {
@@ -347,6 +367,91 @@ describe("HermesControlAdapter (Phase 1)", () => {
       expect(deletedSessions).toEqual(["sess-new-1"]);
     } finally {
       await new Promise<void>((r) => recoveryServer.close(() => r()));
+    }
+  });
+
+  it("parses native Hermes v0.23.6 SSE events (assistant.delta, tool.progress, assistant.completed, run.failed)", async () => {
+    const sseServer: Server = createServer((req, res) => {
+      if (req.url === "/api/sessions/sess-v23/chat/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("event: tool.progress\n");
+        res.write(`data: ${JSON.stringify({ tool: "web_search", status: "running", delta: "DO_NOT_LEAK" })}\n\n`);
+        res.write("event: tool.started\n");
+        res.write(`data: ${JSON.stringify({ tool_name: "web_search", text: "DO_NOT_LEAK" })}\n\n`);
+        res.write("event: assistant.commentary\n");
+        res.write(`data: ${JSON.stringify({ text: "DO_NOT_LEAK_COMMENTARY" })}\n\n`);
+        res.write("event: assistant.delta\n");
+        res.write(`data: ${JSON.stringify({ delta: "Hello " })}\n\n`);
+        res.write("event: assistant.delta\n");
+        res.write(`data: ${JSON.stringify({ text: "world!" })}\n\n`);
+        res.write("event: assistant.completed\n");
+        res.write(`data: ${JSON.stringify({ content: "Hello world!" })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (req.url === "/api/sessions/sess-completed-only/chat/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("event: assistant.completed\n");
+        res.write(`data: ${JSON.stringify({ content: "Final only" })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (req.url === "/api/sessions/sess-fail/chat/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("event: assistant.delta\n");
+        res.write(`data: ${JSON.stringify({ delta: "partial " })}\n\n`);
+        res.write("event: run.failed\n");
+        res.write(`data: ${JSON.stringify({ message: "boom" })}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => sseServer.listen(0, "127.0.0.1", () => r()));
+    const addr = sseServer.address();
+    const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    try {
+      const gw = new HermesGatewayClient({
+        baseUrl: url,
+        apiKey: FAKE_KEY,
+        isExactDevelopment: true,
+      });
+
+      const chunks: string[] = [];
+      for await (const d of gw.streamSessionChat({
+        profile: "",
+        sessionId: "sess-v23",
+        message: "hi",
+      })) {
+        chunks.push(d);
+      }
+      expect(chunks.join("")).toBe("Hello world!");
+
+      const completedOnly: string[] = [];
+      for await (const d of gw.streamSessionChat({
+        profile: "",
+        sessionId: "sess-completed-only",
+        message: "hi",
+      })) {
+        completedOnly.push(d);
+      }
+      expect(completedOnly.join("")).toBe("Final only");
+
+      await expect(async () => {
+        for await (const _ of gw.streamSessionChat({
+          profile: "",
+          sessionId: "sess-fail",
+          message: "hi",
+        })) {
+          // noop
+        }
+      }).rejects.toThrow("Hermes stream error.");
+    } finally {
+      await new Promise<void>((r) => sseServer.close(() => r()));
     }
   });
 });

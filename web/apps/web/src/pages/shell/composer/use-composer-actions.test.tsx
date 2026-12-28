@@ -754,3 +754,69 @@ it("refuses text over the message limit before any request and keeps the draft",
   expect(accepted).toBe(true);
   expect(rpc.threads.send).toHaveBeenCalledTimes(1);
 });
+
+it("clears a pending send when the stored message arrives with the same seq after live events", async () => {
+  me = { userId: "user-1" } as Me;
+  const stored = (seq: number, text: string): ThreadMessage => ({
+    id: `m-${seq}`,
+    threadId: "t-1",
+    seq,
+    role: "user",
+    blocks: [{ kind: "text", text }],
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  activeSnapshot = {
+    threadId: "t-1",
+    messages: [stored(0, "earlier"), stored(1, "hello there")],
+  } as ThreadSnapshot;
+  act(() => root.render(<Harness />));
+  rpc.threads.send.mockResolvedValue({ runId: "run-2", taskId: "run-2", seq: 2 });
+
+  await act(async () => void (await latest.sendMessage("next words", [], "nonce-2")));
+  expect(latest.pendingSends).toHaveLength(1);
+  expect(latest.pendingSends[0]).toMatchObject({
+    threadKey: "bot-1",
+    clientNonce: "nonce-2",
+    text: "next words",
+    afterSeq: 1,
+    acceptedSeq: 2,
+  });
+  expect(latest.transcriptProps.transcript?.messages.map((message) => message.id)).toEqual([
+    "m-0",
+    "m-1",
+    "pending:nonce-2",
+  ]);
+
+  activeSnapshot = {
+    threadId: "t-1",
+    messages: [stored(0, "earlier"), stored(1, "hello there"), stored(2, "next words")],
+  } as ThreadSnapshot;
+  act(() => root.render(<Harness />));
+  expect(latest.pendingSends).toEqual([]);
+  expect(latest.transcriptProps.transcript).toBeUndefined();
+  expect(activeSnapshot.messages.filter((message) => message.role === "user")).toHaveLength(3);
+});
+
+it("ignores a second submit while the first send is still in flight", async () => {
+  me = { userId: "user-1" } as Me;
+  activeSnapshot = { threadId: "t-1", messages: [] } as unknown as ThreadSnapshot;
+  const sending = deferred<{ runId: string; taskId: string; seq: number }>();
+  rpc.threads.send.mockReturnValue(sending.promise);
+
+  let first!: Promise<boolean>;
+  act(() => {
+    first = latest.sendMessage("only once", [], "nonce-1");
+  });
+  let second!: boolean;
+  await act(async () => {
+    second = await latest.sendMessage("only once", [], "nonce-2");
+  });
+
+  expect(second).toBe(false);
+  expect(rpc.threads.send).toHaveBeenCalledTimes(1);
+  expect(latest.pendingSends.map((pending) => pending.clientNonce)).toEqual(["nonce-1"]);
+
+  sending.resolve({ runId: "run-1", taskId: "run-1", seq: 0 });
+  await act(async () => void (await first));
+  expect(rpc.threads.send).toHaveBeenCalledTimes(1);
+});

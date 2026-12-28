@@ -404,6 +404,8 @@ export class HermesGatewayClient {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let currentEvent = "";
+    let emittedAnyDelta = false;
 
     try {
       while (true) {
@@ -416,9 +418,24 @@ export class HermesGatewayClient {
           const line = buffer.slice(0, newlineIdx).trimEnd();
           buffer = buffer.slice(newlineIdx + 1);
 
-          if (!line || !line.startsWith("data:")) continue;
+          if (!line) {
+            currentEvent = "";
+            continue;
+          }
+          if (line.startsWith("event:")) {
+            currentEvent = line.slice("event:".length).trim();
+            continue;
+          }
+          if (!line.startsWith("data:")) continue;
           const data = line.slice("data:".length).trim();
           if (data === "[DONE]") return;
+
+          if (currentEvent === "error" || currentEvent === "run.failed") {
+            throw new HermesError("Hermes stream error.", 502);
+          }
+          if (NON_ANSWER_EVENTS.has(currentEvent)) {
+            continue;
+          }
 
           let parsed: unknown;
           try {
@@ -429,8 +446,21 @@ export class HermesGatewayClient {
           if (isSseErrorFrame(parsed)) {
             throw new HermesError("Hermes stream error.", 502);
           }
-          const delta = extractSseDelta(parsed);
-          if (delta) yield delta;
+          if (currentEvent === "assistant.completed" || isCompletedFrame(parsed)) {
+            if (!emittedAnyDelta) {
+              const finalContent = extractCompletedText(parsed);
+              if (finalContent) {
+                emittedAnyDelta = true;
+                yield finalContent;
+              }
+            }
+            continue;
+          }
+          const delta = extractSseDelta(parsed, currentEvent);
+          if (delta) {
+            emittedAnyDelta = true;
+            yield delta;
+          }
         }
       }
     } catch (err) {
@@ -447,12 +477,46 @@ export class HermesGatewayClient {
 export function isSseErrorFrame(parsed: unknown): boolean {
   if (!parsed || typeof parsed !== "object") return false;
   const obj = parsed as Record<string, unknown>;
-  return Boolean(obj.error) || obj.type === "error";
+  return Boolean(obj.error) || obj.type === "error" || obj.type === "run.failed";
 }
 
-export function extractSseDelta(parsed: unknown): string | null {
+function isCompletedFrame(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== "object") return false;
+  const obj = parsed as Record<string, unknown>;
+  return obj.type === "assistant.completed";
+}
+
+function extractCompletedText(parsed: unknown): string | null {
   if (!parsed || typeof parsed !== "object") return null;
   const obj = parsed as Record<string, unknown>;
+  if (typeof obj.content === "string" && obj.content.length > 0) return obj.content;
+  if (typeof obj.text === "string" && obj.text.length > 0) return obj.text;
+  return null;
+}
+
+const NON_ANSWER_EVENTS = new Set([
+  "tool.progress",
+  "tool.started",
+  "tool.completed",
+  "tool.failed",
+  "assistant.commentary",
+  "message.started",
+  "run.started",
+  "run.completed",
+  "run.queued",
+  "hermes.tool.progress",
+]);
+
+export function extractSseDelta(parsed: unknown, eventName = ""): string | null {
+  if (!parsed || typeof parsed !== "object") return null;
+  const obj = parsed as Record<string, unknown>;
+
+  if (
+    NON_ANSWER_EVENTS.has(eventName) ||
+    (typeof obj.type === "string" && NON_ANSWER_EVENTS.has(obj.type))
+  ) {
+    return null;
+  }
 
   // OpenAI /v1/chat/completions delta
   const choiceContent = (
@@ -462,7 +526,14 @@ export function extractSseDelta(parsed: unknown): string | null {
     return choiceContent;
   }
 
-  // Native /api/sessions/{id}/chat/stream delta/content
+  // Native Hermes v0.23.6 /api/sessions/{id}/chat/stream events
+  if (eventName === "assistant.delta" || obj.type === "assistant.delta") {
+    if (typeof obj.delta === "string" && obj.delta.length > 0) return obj.delta;
+    if (typeof obj.text === "string" && obj.text.length > 0) return obj.text;
+    if (typeof obj.content === "string" && obj.content.length > 0) return obj.content;
+    return null;
+  }
+
   if (typeof obj.delta === "string" && obj.delta.length > 0) {
     return obj.delta;
   }

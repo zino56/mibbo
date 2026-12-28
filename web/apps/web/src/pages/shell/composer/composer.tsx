@@ -269,6 +269,8 @@ const ComposerBody = memo(function Composer({
   });
 
   const editRevision = useRef(0);
+  // Serializes same-tick submits before the `sending` prop can re-render.
+  const sendLock = useRef(false);
   useEffect(
     () =>
       subscribeComposerDraftAccepted(draftKey, (text) => {
@@ -471,8 +473,7 @@ const ComposerBody = memo(function Composer({
     updatePickers(value, caret, end, edit.bindings);
   }
 
-  async function send(imageHandling?: "file") {
-    if (!canSend || sending || disabled) return;
+  async function sendNow(imageHandling?: "file") {
     setLargePaste(null);
     const revision = editRevision.current;
     // Recovery rebuilds the draft from text alone, so only a plain-text send —
@@ -550,6 +551,15 @@ const ComposerBody = memo(function Composer({
     if (nonceRecoverable) keepComposerRetryNonce(draftKey, submission, clientNonce);
     commitComposition(submitted, false);
     setSelectedSkill(selectedSkill);
+  }
+  async function send(imageHandling?: "file") {
+    if (!canSend || sending || disabled || sendLock.current) return;
+    sendLock.current = true;
+    try {
+      await sendNow(imageHandling);
+    } finally {
+      sendLock.current = false;
+    }
   }
 
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {

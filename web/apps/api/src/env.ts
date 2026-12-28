@@ -17,6 +17,19 @@ export interface AppEnv {
   hermesBaseUrl: string;
   hermesApiKey: string;
   hermesProfile: string;
+  deploymentOperatorEmails: string[];
+}
+
+export function isDeploymentOperator(
+  email: string,
+  operatorEmails: readonly string[],
+  options: { emailVerified?: boolean; requireVerified?: boolean } = {},
+): boolean {
+  if (options.requireVerified && !options.emailVerified) {
+    return false;
+  }
+  const normalized = email.trim().toLowerCase();
+  return normalized.length > 0 && operatorEmails.includes(normalized);
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -79,6 +92,10 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
     hermesBaseUrl,
     hermesApiKey: source.HERMES_API_KEY ?? "",
     hermesProfile: (source.HERMES_PROFILE ?? "").trim(),
+    deploymentOperatorEmails: (source.DEPLOYMENT_OPERATOR_EMAILS ?? "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
   };
 }
 

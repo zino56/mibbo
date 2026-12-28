@@ -5,6 +5,17 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_CLI_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
+const SAFE_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "LANG",
+  "LC_ALL",
+  "SystemRoot",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+] as const;
 
 export type CliCommandKey =
   | "profile.list"
@@ -54,8 +65,11 @@ export class HermesCliManager {
     hermesHome?: string;
     runner?: CliRunner;
   } = {}) {
-    this.bin = options.bin?.trim() || "hermes";
-    this.hermesHome = options.hermesHome?.trim() || undefined;
+    this.bin = options.bin?.trim() || process.env.HERMES_BIN?.trim() || "hermes";
+    this.hermesHome =
+      options.hermesHome?.trim() ||
+      process.env.HERMES_HOME?.trim() ||
+      (process.platform === "linux" ? "/data/home/.hermes" : undefined);
     this.runner = options.runner ?? defaultRunner;
   }
 
@@ -77,26 +91,24 @@ export class HermesCliManager {
   async runAllowlisted(
     key: CliCommandKey,
     actor: CliActor,
-    extraArgs: readonly string[] = [],
   ): Promise<CliExecResult> {
     this.assertAuthorized(actor);
     const spec = CLI_ALLOWLIST[key];
     if (!spec) {
       throw new Error("Disallowed Hermes CLI command.");
     }
-    for (const arg of extraArgs) {
-      if (!/^[a-zA-Z0-9._:-]+$/.test(arg)) {
-        throw new Error("Invalid Hermes CLI argument.");
-      }
-    }
 
     const execute = async (): Promise<CliExecResult> => {
-      const env: NodeJS.ProcessEnv = { ...process.env };
+      const env: NodeJS.ProcessEnv = {};
+      for (const k of SAFE_ENV_KEYS) {
+        const v = process.env[k];
+        if (v !== undefined) env[k] = v;
+      }
       if (this.hermesHome) {
         env.HERMES_HOME = this.hermesHome;
       }
 
-      const args = [...spec.args, ...extraArgs];
+      const args = [...spec.args];
       try {
         const { stdout } = await this.runner(this.bin, args, {
           timeout: DEFAULT_CLI_TIMEOUT_MS,

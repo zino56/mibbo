@@ -2365,6 +2365,26 @@ describe("thread event reduction from sparse live events", () => {
     expect(next?.cursor).toBe(11);
   });
 
+  it("stores the message seq from a created payload separately from the event cursor", () => {
+    const next = reduceThreadSnapshot(liveSnapshot(), {
+      type: "thread.message.created",
+      seq: 11,
+      payload: {
+        messageId: "user-message-1",
+        seq: 2,
+        role: "user",
+        blocks: [{ kind: "text", text: "hello" }],
+      },
+    });
+
+    expect(next?.cursor).toBe(11);
+    expect(next?.messages.at(-1)).toMatchObject({
+      id: "user-message-1",
+      seq: 2,
+      role: "user",
+    });
+  });
+
   it("preserves ask actions and runId on created messages", () => {
     const initial = liveSnapshot();
     const askBlock = {

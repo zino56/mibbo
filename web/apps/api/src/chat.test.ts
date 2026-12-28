@@ -353,6 +353,28 @@ describe.skipIf(!OWNER_DB_URL || !APP_DB_URL)("Chat RLS, Maya seeding & threads 
     ]);
     expect([claim1.won, claim2.won].filter(Boolean)).toHaveLength(1);
     expect(claim1.sessionId).toBe(claim2.sessionId);
+
+    // Existing conversation with prior messages transfers context on first Hermes session creation
+    await withTenantTransaction(appPool, ctxA, async (client) => {
+      await client.query(`update "conversations" set "hermes_session_id" = null where "id" = $1`, [
+        maya!.threadId,
+      ]);
+    });
+    const sendWithHistory = await app.request("http://localhost:5174/rpc/threads/send", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://localhost:5174",
+        Cookie: cookieA,
+        "x-mibbo-tenant-id": bootABody.json.me.spaceId,
+      },
+      body: JSON.stringify({ json: { botId: maya!.id, text: "Follow up" } }),
+    });
+    expect(sendWithHistory.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 200));
+    const lastHermesReq = fakeHermes.requests.at(-1);
+    expect(lastHermesReq?.body).toContain("Hello Maya");
+    expect(lastHermesReq?.body).toContain("Follow up");
   });
 });
 

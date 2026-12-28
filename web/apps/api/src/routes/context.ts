@@ -55,6 +55,15 @@ const phase2Contract = {
   models: {
     list: appContract.models.list,
   },
+  onboarding: {
+    signupSurvey: appContract.onboarding.signupSurvey,
+    firstBot: appContract.onboarding.firstBot,
+    start: appContract.onboarding.start,
+    promptFocus: appContract.onboarding.promptFocus,
+    choose: appContract.onboarding.choose,
+    dismissFocus: appContract.onboarding.dismissFocus,
+    appConnected: appContract.onboarding.appConnected,
+  },
   threads: {
     head: appContract.threads.head,
     get: appContract.threads.get,

@@ -154,7 +154,7 @@ export function createApp({
       }),
     });
 
-  app.route("/", hermesAdminRoutes(resolveSession, adapter));
+  app.route("/", hermesAdminRoutes(resolveSession, adapter, env));
 
   const router = createMibboRouter({ env });
   mountRpcRoute(app, router, resolveSession, pool, env);

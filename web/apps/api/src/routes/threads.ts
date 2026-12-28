@@ -31,6 +31,11 @@ interface StoredMessageRow {
   created_at: Date;
 }
 
+interface SendReceiptRow {
+  seq: number;
+  send_run_id: string | null;
+}
+
 function toThreadMessage(row: StoredMessageRow, botId: string): ThreadMessage {
   return {
     id: row.id,
@@ -140,6 +145,8 @@ async function appendMessage(
     authorUserId?: string;
     authorName?: string;
     runId?: string;
+    sendRunId?: string;
+    clientNonce?: string;
   },
 ): Promise<{ message: StoredMessageRow; dbSeq: number }> {
   return withTenantTransaction(pool, ctx, async (client) => {
@@ -157,8 +164,8 @@ async function appendMessage(
     const blocks = [{ kind: "text", text: input.text }];
     const msgRes = await client.query<StoredMessageRow>(
       `insert into "messages"
-         ("tenant_id", "conversation_id", "seq", "role", "blocks", "author_user_id", "author_name", "run_id")
-       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+         ("tenant_id", "conversation_id", "seq", "role", "blocks", "author_user_id", "author_name", "run_id", "send_run_id", "client_nonce")
+       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
        returning "id", "conversation_id", "seq", "role", "blocks",
                  "author_user_id", "author_name", "run_id", "created_at"`,
       [
@@ -170,10 +177,51 @@ async function appendMessage(
         input.authorUserId ?? null,
         input.authorName ?? null,
         input.runId ?? null,
+        input.sendRunId ?? null,
+        input.clientNonce ?? null,
       ],
     );
     return { message: msgRes.rows[0]!, dbSeq: seq };
   });
+}
+
+async function findMessageByClientNonce(
+  pool: Pool,
+  ctx: TenantContext,
+  conversationId: string,
+  clientNonce: string,
+): Promise<SendReceiptRow | null> {
+  return withTenantTransaction(pool, ctx, async (client) => {
+    const { rows } = await client.query<SendReceiptRow>(
+      `select "seq", "send_run_id"
+       from "messages"
+       where "conversation_id" = $1 and "client_nonce" = $2
+       limit 1`,
+      [conversationId, clientNonce],
+    );
+    return rows[0] ?? null;
+  });
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === "23505"
+  );
+}
+
+function replayReceipt(message: SendReceiptRow) {
+  if (!message.send_run_id) {
+    throw new ORPCError("INTERNAL_SERVER_ERROR", {
+      message: "Stored message is missing its send receipt.",
+    });
+  }
+  return {
+    taskId: message.send_run_id,
+    runId: message.send_run_id,
+    seq: message.seq,
+  };
 }
 
 export function createThreadsHandlers(deps: {
@@ -186,6 +234,18 @@ export function createThreadsHandlers(deps: {
   const bus = deps.eventBus ?? new ThreadEventBus();
   const rateLimiter = deps.rateLimiter ?? new SendRateLimiter();
   const inFlightSessionCreate = new Map<string, Promise<string | null>>();
+  const conversationSendQueue = new Map<string, Promise<void>>();
+
+  const serializeConversationSend = (conversationId: string, task: () => Promise<void>) => {
+    const prev = conversationSendQueue.get(conversationId) ?? Promise.resolve();
+    const next = prev.then(task, task).finally(() => {
+      if (conversationSendQueue.get(conversationId) === next) {
+        conversationSendQueue.delete(conversationId);
+      }
+    });
+    conversationSendQueue.set(conversationId, next);
+    return next;
+  };
 
   const ensureHermesSession = async (
     pool: Pool,
@@ -193,13 +253,17 @@ export function createThreadsHandlers(deps: {
     conversationId: string,
     profile: string,
     initialSessionId: string | null,
-  ): Promise<string | null> => {
-    if (initialSessionId) return initialSessionId;
-    if (!deps.hermes.createSession) return null;
+  ): Promise<{ sessionId: string | null; createdNow: boolean }> => {
+    if (initialSessionId) return { sessionId: initialSessionId, createdNow: false };
+    if (!deps.hermes.createSession) return { sessionId: null, createdNow: false };
 
     const existingPromise = inFlightSessionCreate.get(conversationId);
-    if (existingPromise) return existingPromise;
+    if (existingPromise) {
+      const sid = await existingPromise;
+      return { sessionId: sid, createdNow: false };
+    }
 
+    let createdHere = false;
     const pending = (async (): Promise<string | null> => {
       const dbExisting = await getConversationHermesSessionId(pool, ctx, conversationId);
       if (dbExisting) return dbExisting;
@@ -237,13 +301,15 @@ export function createThreadsHandlers(deps: {
           .deleteSession({ profile, sessionId: candidateId })
           .catch(() => undefined);
       }
+      createdHere = claimed.won;
       return claimed.sessionId;
     })().finally(() => {
       inFlightSessionCreate.delete(conversationId);
     });
 
     inFlightSessionCreate.set(conversationId, pending);
-    return pending;
+    const sid = await pending;
+    return { sessionId: sid, createdNow: createdHere };
   };
 
   const resolveTarget = async (
@@ -328,19 +394,50 @@ export function createThreadsHandlers(deps: {
       });
     }
 
-    rateLimiter.check(context.actor.userId);
-
     const ctx = { userId: context.actor.userId, tenantId: context.tenantId };
     const target = await resolveTarget(context.pool, ctx, input.botId);
+
+    // A retry with the same nonce is the same send: return its stored message
+    // receipt without writing another row, emitting another event, or running Hermes again.
+    if (input.clientNonce) {
+      const existing = await findMessageByClientNonce(
+        context.pool,
+        ctx,
+        target.conversationId,
+        input.clientNonce,
+      );
+      if (existing) return replayReceipt(existing);
+    }
+
+    rateLimiter.check(context.actor.userId);
     const runId = randomUUID();
 
-    const { message: userMsg, dbSeq } = await appendMessage(context.pool, ctx, {
-      conversationId: target.conversationId,
-      role: "user",
-      text,
-      authorUserId: context.actor.userId,
-      authorName: context.actor.name,
-    });
+    let userMsg: StoredMessageRow;
+    let dbSeq: number;
+    try {
+      const appended = await appendMessage(context.pool, ctx, {
+        conversationId: target.conversationId,
+        role: "user",
+        text,
+        authorUserId: context.actor.userId,
+        authorName: context.actor.name,
+        sendRunId: runId,
+        clientNonce: input.clientNonce,
+      });
+      userMsg = appended.message;
+      dbSeq = appended.dbSeq;
+    } catch (error) {
+      if (input.clientNonce && isUniqueViolation(error)) {
+        const existing = await findMessageByClientNonce(
+          context.pool,
+          ctx,
+          target.conversationId,
+          input.clientNonce,
+        );
+        if (existing) return replayReceipt(existing);
+      }
+      throw error;
+    }
 
     const userEventSeq = bus.nextSeq(target.conversationId, dbSeq - 1);
     const createdAt = userMsg.created_at.toISOString();
@@ -355,6 +452,7 @@ export function createThreadsHandlers(deps: {
       createdAt,
       payload: {
         messageId: userMsg.id,
+        seq: userMsg.seq,
         role: "user",
         blocks: userMsg.blocks,
         author: { id: context.actor.userId, name: context.actor.name },
@@ -397,8 +495,8 @@ export function createThreadsHandlers(deps: {
       }))
       .filter((m) => m.content.length > 0);
 
-    // Stream Hermes reply asynchronously while returning the send receipt immediately.
-    void (async () => {
+    // Serialize background Hermes turns per conversation so replies cannot interleave out of order.
+    void serializeConversationSend(target.conversationId, async () => {
       let fullReply = "";
       const profile = target.hermesProfile || effectiveProfile;
       const emitDelta = (delta: string) => {
@@ -416,10 +514,20 @@ export function createThreadsHandlers(deps: {
         });
       };
 
+      const buildSessionMessage = (includeHistory: boolean): string => {
+        if (!includeHistory) return text;
+        const prior = hermesMessages.slice(0, -1);
+        if (prior.length === 0) return text;
+        const transcript = prior
+          .map((m) => `${m.role === "assistant" ? "Assistant" : "User"}: ${m.content}`)
+          .join("\n");
+        return `[Prior conversation context]\n${transcript}\n\n[Current message]\n${text}`;
+      };
+
       try {
         let usedSessionStream = false;
         if (deps.hermes.createSession && deps.hermes.streamSessionChat) {
-          let sessionId = await ensureHermesSession(
+          let ensured = await ensureHermesSession(
             context.pool,
             ctx,
             target.conversationId,
@@ -427,12 +535,12 @@ export function createThreadsHandlers(deps: {
             target.hermesSessionId,
           );
 
-          if (sessionId) {
+          if (ensured.sessionId) {
             try {
               for await (const delta of deps.hermes.streamSessionChat({
                 profile,
-                sessionId,
-                message: text,
+                sessionId: ensured.sessionId,
+                message: buildSessionMessage(ensured.createdNow),
                 timeoutMs: CHAT_TIMEOUT_MS,
               })) {
                 emitDelta(delta);
@@ -458,22 +566,22 @@ export function createThreadsHandlers(deps: {
                   context.pool,
                   ctx,
                   target.conversationId,
-                  sessionId,
+                  ensured.sessionId,
                 );
-                sessionId = await ensureHermesSession(
+                ensured = await ensureHermesSession(
                   context.pool,
                   ctx,
                   target.conversationId,
                   profile,
                   null,
                 );
-                if (!sessionId) {
+                if (!ensured.sessionId) {
                   throw new HermesError("Failed to recreate Hermes session.", 502);
                 }
                 for await (const delta of deps.hermes.streamSessionChat({
                   profile,
-                  sessionId,
-                  message: text,
+                  sessionId: ensured.sessionId,
+                  message: buildSessionMessage(true),
                   timeoutMs: CHAT_TIMEOUT_MS,
                 })) {
                   emitDelta(delta);
@@ -513,6 +621,7 @@ export function createThreadsHandlers(deps: {
           createdAt: botMsg.created_at.toISOString(),
           payload: {
             messageId: botMsg.id,
+            seq: botMsg.seq,
             role: "bot",
             blocks: botMsg.blocks,
           },
@@ -546,12 +655,12 @@ export function createThreadsHandlers(deps: {
           payload: { status: "failed", error: message },
         });
       }
-    })();
+    });
 
     return {
       taskId: runId,
       runId,
-      seq: userEventSeq,
+      seq: userMsg.seq,
     };
   });
 

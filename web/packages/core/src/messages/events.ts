@@ -88,7 +88,7 @@ export function projectMessages(
       messages.push({
         id: (payload.messageId as string) ?? event.id,
         threadId: event.threadId,
-        seq: event.seq,
+        seq: typeof payload.seq === "number" ? payload.seq : event.seq,
         role,
         blocks,
         botId: event.botId ?? undefined,

@@ -1286,6 +1286,23 @@ describe("Composer", () => {
   });
 });
 
+it("sends once when Enter repeats before the first submission settles", async () => {
+  let finish!: Deferred<boolean>;
+  const onSend = vi.fn(() => {
+    finish = deferred();
+    return finish.promise;
+  });
+  const textarea = renderComposer(onSend);
+  type(textarea, "hello");
+  act(() => {
+    textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  expect(onSend).toHaveBeenCalledTimes(1);
+  expect(onSend).toHaveBeenCalledWith("hello", [], expect.any(String));
+  await act(async () => finish.resolve(true));
+});
+
 it.each([true, false])(
   "keeps a pending draft recoverable across unmount (accepted: %s)",
   async (accepted) => {

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.js";
 import { runMigrations } from "./db/migrate.js";
 import { createPgPool } from "./db/pool.js";
-import { verifyRoleEnforcesRls, withTenantTransaction } from "./db/rls.js";
+import { verifyRoleEnforcesRls, withTenantTransaction, withUserTransaction } from "./db/rls.js";
 import { createEmailSender, type AuthEmailMessage } from "./email.js";
 import { loadEnv } from "./env.js";
 
@@ -186,6 +186,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
       BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0001",
       AUTH_RATE_LIMIT_ENABLED: "false",
       REQUIRE_EMAIL_VERIFICATION: "true",
+      SIGNUPS_ENABLED: "true",
     });
     const { app: verifyApp } = createApp({
       env: verifyEnv,
@@ -450,9 +451,22 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
       client.release();
     }
 
-    // Scoped transaction only sees its own tenant
-    const { rows: allOwnerTenants } = await ownerPool.query<{ id: string; created_by_user_id: string }>(
-      'SELECT id, created_by_user_id FROM "tenants" LIMIT 1',
+    // Scoped transaction only sees its own tenant.
+    // FORCE RLS also applies to mibbo_owner, so resolve a tenant through a user context.
+    const { rows: users } = await ownerPool.query<{ id: string }>(
+      'SELECT "id" FROM "user" WHERE "email" = $1',
+      ["alice@example.com"],
+    );
+    const aliceUser = users[0]!;
+    const allOwnerTenants = await withUserTransaction(
+      ownerPool,
+      aliceUser.id,
+      async (client) =>
+        (
+          await client.query<{ id: string; created_by_user_id: string }>(
+            'SELECT "id", "created_by_user_id" FROM "tenants" ORDER BY "created_at" LIMIT 1',
+          )
+        ).rows,
     );
     const target = allOwnerTenants[0]!;
     const scopedRows = await withTenantTransaction(
