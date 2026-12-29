@@ -26,6 +26,12 @@ export interface HermesRuntime {
     signal?: AbortSignal;
     timeoutMs?: number;
   }): AsyncGenerator<string, void, void>;
+  streamRunEvents?(options: {
+    profile?: string;
+    runId: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): AsyncGenerator<string, void, void>;
 }
 
 export class HermesError extends Error {
@@ -35,6 +41,24 @@ export class HermesError extends Error {
   ) {
     super(message);
     this.name = "HermesError";
+  }
+}
+
+export class HermesQueuedError extends HermesError {
+  constructor(
+    message: string,
+    readonly runId?: string,
+    readonly deliveryId?: string,
+  ) {
+    super(message, 202);
+    this.name = "HermesQueuedError";
+  }
+}
+
+export class HermesCancelledError extends HermesError {
+  constructor(message = "Hermes run was cancelled.") {
+    super(message, 499);
+    this.name = "HermesCancelledError";
   }
 }
 
@@ -88,6 +112,15 @@ export class HttpHermesRuntime implements HermesRuntime {
 
   streamChat(options: StreamChatOptions): AsyncGenerator<string, void, void> {
     return this.gateway.streamChat(options);
+  }
+
+  streamRunEvents(options: {
+    profile?: string;
+    runId: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): AsyncGenerator<string, void, void> {
+    return this.gateway.streamRunEvents(options);
   }
 }
 

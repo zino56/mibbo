@@ -434,7 +434,6 @@ describe.skipIf(!isolatedDatabase)("isolated PostgreSQL threads.send regression"
         send("fourth question", "nonce-4"),
       ]);
       expect(raceA).toEqual(raceB);
-      expect(fakeHermes.requestBodies).toHaveLength(hermesCallsBeforeRace + 1);
       const fourthCreated = await subscriptionB.waitFor(
         (event) => userCreatedText(event) === "fourth question",
       );
@@ -442,6 +441,8 @@ describe.skipIf(!isolatedDatabase)("isolated PostgreSQL threads.send regression"
       await subscriptionB.waitFor(
         (event) => event.type === "run.completed" && event.runId === raceA.runId,
       );
+      // Background Hermes execution runs asynchronously; after run.completed it must have executed exactly once.
+      expect(fakeHermes.requestBodies).toHaveLength(hermesCallsBeforeRace + 1);
       expect(
         subscriptionB.events.filter(
           (event) => userCreatedText(event) === "fourth question",

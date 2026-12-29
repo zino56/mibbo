@@ -7,7 +7,8 @@
     "dev": "vite --port 5174",
     "build": "lingui extract-template && cross-env NODE_ENV=production RAYON_NUM_THREADS=1 UV_THREADPOOL_SIZE=1 vite build",
     "preview": "vite preview",
-    "check": "tsc --noEmit -p tsconfig.json"
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
   },
   "dependencies": {
     "@babel/core": "7.29.13",
@@ -18,9 +19,6 @@
     "@lingui/format-po": "6.12.0",
     "@lingui/react": "6.12.0",
     "@lingui/vite-plugin": "6.12.0",
-    "@orpc/client": "1.16.2",
-    "@orpc/contract": "1.16.2",
-    "@orpc/tanstack-query": "1.16.2",
     "@mibbo/chat-ui": "workspace:*",
     "@mibbo/contracts": "workspace:*",
     "@mibbo/core": "workspace:*",
@@ -29,6 +27,9 @@
     "@mibbo/page-kit": "workspace:*",
     "@mibbo/ui-tokens": "workspace:*",
     "@mibbo/ui-web": "workspace:*",
+    "@orpc/client": "1.16.2",
+    "@orpc/contract": "1.16.2",
+    "@orpc/tanstack-query": "1.16.2",
     "@rolldown/plugin-babel": "0.2.4",
     "@sentry/react": "11.11.0",
     "@simplewebauthn/browser": "13.3.0",
@@ -51,6 +52,8 @@
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "cross-env": "10.1.0",
-    "typescript": "^5.8.3"
+    "jsdom": "^31.3.0",
+    "typescript": "^5.8.3",
+    "vitest": "5.1.0"
   }
 }

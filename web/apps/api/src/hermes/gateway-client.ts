@@ -1,5 +1,11 @@
 import { validateHermesBaseUrl } from "../env.js";
-import { HermesError, type HermesChatMessage, type StreamChatOptions } from "./runtime.js";
+import {
+  HermesCancelledError,
+  HermesError,
+  HermesQueuedError,
+  type HermesChatMessage,
+  type StreamChatOptions,
+} from "./runtime.js";
 
 export interface HermesHealth {
   ok: boolean;
@@ -43,6 +49,21 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_STREAM_TIMEOUT_MS = 120_000;
 const PROFILE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const SESSION_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+
+function extractEnvelopeList(raw: unknown, ...keys: string[]): Record<string, unknown>[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object");
+  }
+  if (!raw || typeof raw !== "object") return [];
+  const obj = raw as Record<string, unknown>;
+  for (const key of ["data", ...keys]) {
+    const val = obj[key];
+    if (Array.isArray(val)) {
+      return val.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object");
+    }
+  }
+  return [];
+}
 
 export function validateProfileSlug(profile: string): string {
   const trimmed = profile.trim();
@@ -215,13 +236,13 @@ export class HermesGatewayClient {
   }
 
   async listSkills(profile?: string, signal?: AbortSignal): Promise<Array<{ name: string; description?: string; enabled?: boolean }>> {
-    const raw = await this.requestJson<{ skills?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>>(
+    const raw = await this.requestJson<unknown>(
       "/v1/skills",
       { profile, useProfilePrefix: Boolean(profile?.trim()), signal },
     );
-    const list = Array.isArray(raw) ? raw : (raw.skills ?? []);
+    const list = extractEnvelopeList(raw, "skills");
     return list
-      .filter((s) => typeof s?.name === "string")
+      .filter((s) => typeof s.name === "string")
       .map((s) => ({
         name: String(s.name),
         description: typeof s.description === "string" ? s.description : undefined,
@@ -230,13 +251,13 @@ export class HermesGatewayClient {
   }
 
   async listToolsets(profile?: string, signal?: AbortSignal): Promise<Array<{ name: string; enabled?: boolean }>> {
-    const raw = await this.requestJson<{ toolsets?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>>(
+    const raw = await this.requestJson<unknown>(
       "/v1/toolsets",
       { profile, useProfilePrefix: Boolean(profile?.trim()), signal },
     );
-    const list = Array.isArray(raw) ? raw : (raw.toolsets ?? []);
+    const list = extractEnvelopeList(raw, "toolsets");
     return list
-      .filter((t) => typeof t?.name === "string" || typeof t?.id === "string")
+      .filter((t) => typeof t.name === "string" || typeof t.id === "string")
       .map((t) => ({
         name: String(t.name ?? t.id),
         enabled: typeof t.enabled === "boolean" ? t.enabled : undefined,
@@ -244,13 +265,13 @@ export class HermesGatewayClient {
   }
 
   async listSessions(profile?: string, signal?: AbortSignal): Promise<HermesSessionSummary[]> {
-    const raw = await this.requestJson<{ sessions?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>>(
+    const raw = await this.requestJson<unknown>(
       "/api/sessions",
       { profile, useProfilePrefix: Boolean(profile?.trim()), signal },
     );
-    const list = Array.isArray(raw) ? raw : (raw.sessions ?? []);
+    const list = extractEnvelopeList(raw, "sessions");
     return list
-      .filter((s) => typeof s?.id === "string" || typeof s?.session_id === "string")
+      .filter((s) => typeof s.id === "string" || typeof s.session_id === "string")
       .map((s) => ({
         id: String(s.id ?? s.session_id),
         title: typeof s.title === "string" ? s.title : undefined,
@@ -261,13 +282,13 @@ export class HermesGatewayClient {
   }
 
   async listJobs(profile?: string, signal?: AbortSignal): Promise<Array<{ id: string; name?: string; enabled?: boolean }>> {
-    const raw = await this.requestJson<{ jobs?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>>(
+    const raw = await this.requestJson<unknown>(
       "/api/jobs",
       { profile, useProfilePrefix: Boolean(profile?.trim()), signal },
     );
-    const list = Array.isArray(raw) ? raw : (raw.jobs ?? []);
+    const list = extractEnvelopeList(raw, "jobs");
     return list
-      .filter((j) => typeof j?.id === "string")
+      .filter((j) => typeof j.id === "string")
       .map((j) => ({
         id: String(j.id),
         name: typeof j.name === "string" ? j.name : undefined,
@@ -340,6 +361,18 @@ export class HermesGatewayClient {
     yield* this.streamSse(url, { message: options.message }, options.signal, options.timeoutMs);
   }
 
+  async *streamRunEvents(options: {
+    profile?: string;
+    runId: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): AsyncGenerator<string, void, void> {
+    const runId = validateSessionId(options.runId);
+    const prefix = options.profile?.trim() ? this.resolveProfilePrefix(options.profile) : "";
+    const url = `${this.baseUrl}${prefix}/v1/runs/${encodeURIComponent(runId)}/events`;
+    yield* this.streamSse(url, undefined, options.signal, options.timeoutMs, "GET");
+  }
+
   async *streamChat(options: StreamChatOptions): AsyncGenerator<string, void, void> {
     const prefix = this.resolveProfilePrefix(options.profile);
     const url = `${this.baseUrl}${prefix}/v1/chat/completions`;
@@ -353,9 +386,10 @@ export class HermesGatewayClient {
 
   private async *streamSse(
     url: string,
-    payload: Record<string, unknown>,
+    payload: Record<string, unknown> | undefined,
     signal?: AbortSignal,
     timeoutMs = DEFAULT_STREAM_TIMEOUT_MS,
+    method: "POST" | "GET" = "POST",
   ): AsyncGenerator<string, void, void> {
     if (!this.apiKey) {
       throw new HermesError("Hermes is not configured on the server.");
@@ -374,13 +408,14 @@ export class HermesGatewayClient {
 
     let response: Response;
     try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${this.apiKey}`,
+      };
+      if (payload !== undefined) headers["Content-Type"] = "application/json";
       response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.apiKey}`,
-        },
-        body: JSON.stringify(payload),
+        method,
+        headers,
+        body: payload !== undefined ? JSON.stringify(payload) : undefined,
         signal: AbortSignal.any([connectController.signal, streamController.signal]),
       });
     } catch {
@@ -406,6 +441,7 @@ export class HermesGatewayClient {
     let buffer = "";
     let currentEvent = "";
     let emittedAnyDelta = false;
+    let queuedMeta: { runId?: string; deliveryId?: string } | null = null;
 
     try {
       while (true) {
@@ -428,10 +464,22 @@ export class HermesGatewayClient {
           }
           if (!line.startsWith("data:")) continue;
           const data = line.slice("data:".length).trim();
-          if (data === "[DONE]") return;
+          if (data === "[DONE]") {
+            if (queuedMeta && !emittedAnyDelta) {
+              throw new HermesQueuedError(
+                "Hermes run is queued.",
+                queuedMeta.runId,
+                queuedMeta.deliveryId,
+              );
+            }
+            return;
+          }
 
           if (currentEvent === "error" || currentEvent === "run.failed") {
             throw new HermesError("Hermes stream error.", 502);
+          }
+          if (currentEvent === "run.cancelled") {
+            throw new HermesCancelledError();
           }
           if (NON_ANSWER_EVENTS.has(currentEvent)) {
             continue;
@@ -445,6 +493,17 @@ export class HermesGatewayClient {
           }
           if (isSseErrorFrame(parsed)) {
             throw new HermesError("Hermes stream error.", 502);
+          }
+          if (isCancelledFrame(parsed)) {
+            throw new HermesCancelledError();
+          }
+          if (currentEvent === "run.queued" || isQueuedFrame(parsed)) {
+            const obj = parsed as Record<string, unknown>;
+            queuedMeta = {
+              runId: typeof obj.run_id === "string" ? obj.run_id : undefined,
+              deliveryId: typeof obj.delivery_id === "string" ? obj.delivery_id : undefined,
+            };
+            continue;
           }
           if (currentEvent === "assistant.completed" || isCompletedFrame(parsed)) {
             if (!emittedAnyDelta) {
@@ -463,6 +522,13 @@ export class HermesGatewayClient {
           }
         }
       }
+      if (queuedMeta && !emittedAnyDelta) {
+        throw new HermesQueuedError(
+          "Hermes run is queued.",
+          queuedMeta.runId,
+          queuedMeta.deliveryId,
+        );
+      }
     } catch (err) {
       if (err instanceof HermesError) throw err;
       throw new HermesError("Hermes stream interrupted.", 502);
@@ -472,6 +538,16 @@ export class HermesGatewayClient {
       await reader.cancel().catch(() => undefined);
     }
   }
+}
+
+function isCancelledFrame(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== "object") return false;
+  return (parsed as Record<string, unknown>).type === "run.cancelled";
+}
+
+function isQueuedFrame(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== "object") return false;
+  return (parsed as Record<string, unknown>).type === "run.queued";
 }
 
 export function isSseErrorFrame(parsed: unknown): boolean {
@@ -503,7 +579,6 @@ const NON_ANSWER_EVENTS = new Set([
   "message.started",
   "run.started",
   "run.completed",
-  "run.queued",
   "hermes.tool.progress",
 ]);
 

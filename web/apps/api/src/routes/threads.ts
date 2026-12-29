@@ -10,7 +10,13 @@ import {
   getEmployeeChatTarget,
 } from "../db/employees.js";
 import { type TenantContext, withTenantTransaction } from "../db/rls.js";
-import { HermesError, type HermesChatMessage, type HermesRuntime } from "../hermes/runtime.js";
+import {
+  HermesCancelledError,
+  HermesError,
+  HermesQueuedError,
+  type HermesChatMessage,
+  type HermesRuntime,
+} from "../hermes/runtime.js";
 import { os, requireTenant } from "./context.js";
 
 export const MAX_MESSAGE_LENGTH = 16_000;
@@ -525,80 +531,94 @@ export function createThreadsHandlers(deps: {
       };
 
       try {
-        let usedSessionStream = false;
-        if (deps.hermes.createSession && deps.hermes.streamSessionChat) {
-          let ensured = await ensureHermesSession(
-            context.pool,
-            ctx,
-            target.conversationId,
-            profile,
-            target.hermesSessionId,
-          );
+        try {
+          let usedSessionStream = false;
+          if (deps.hermes.createSession && deps.hermes.streamSessionChat) {
+            let ensured = await ensureHermesSession(
+              context.pool,
+              ctx,
+              target.conversationId,
+              profile,
+              target.hermesSessionId,
+            );
 
-          if (ensured.sessionId) {
-            try {
-              for await (const delta of deps.hermes.streamSessionChat({
-                profile,
-                sessionId: ensured.sessionId,
-                message: buildSessionMessage(ensured.createdNow),
-                timeoutMs: CHAT_TIMEOUT_MS,
-              })) {
-                emitDelta(delta);
-              }
-              usedSessionStream = true;
-            } catch (err) {
-              if (!(err instanceof HermesError && err.statusCode === 404) || fullReply.length > 0) {
-                throw err;
-              }
-              const supported = deps.hermes.supportsSessions
-                ? await deps.hermes.supportsSessions(profile).catch(() => false)
-                : true;
-              if (!supported) {
-                console.warn(
-                  `[chat] session-api-unsupported tenant=${context.tenantId} thread=${target.conversationId} run=${runId}`,
-                );
-              } else {
-                // Bounded recovery: clear stale session id and recreate exactly once
-                console.warn(
-                  `[chat] session-missing tenant=${context.tenantId} thread=${target.conversationId} run=${runId} action=recreate`,
-                );
-                await clearConversationHermesSessionId(
-                  context.pool,
-                  ctx,
-                  target.conversationId,
-                  ensured.sessionId,
-                );
-                ensured = await ensureHermesSession(
-                  context.pool,
-                  ctx,
-                  target.conversationId,
-                  profile,
-                  null,
-                );
-                if (!ensured.sessionId) {
-                  throw new HermesError("Failed to recreate Hermes session.", 502);
-                }
+            if (ensured.sessionId) {
+              try {
                 for await (const delta of deps.hermes.streamSessionChat({
                   profile,
                   sessionId: ensured.sessionId,
-                  message: buildSessionMessage(true),
+                  message: buildSessionMessage(ensured.createdNow),
                   timeoutMs: CHAT_TIMEOUT_MS,
                 })) {
                   emitDelta(delta);
                 }
                 usedSessionStream = true;
+              } catch (err) {
+                if (!(err instanceof HermesError && err.statusCode === 404) || fullReply.length > 0) {
+                  throw err;
+                }
+                const supported = deps.hermes.supportsSessions
+                  ? await deps.hermes.supportsSessions(profile).catch(() => false)
+                  : true;
+                if (!supported) {
+                  console.warn(
+                    `[chat] session-api-unsupported tenant=${context.tenantId} thread=${target.conversationId} run=${runId}`,
+                  );
+                } else {
+                  // Bounded recovery: clear stale session id and recreate exactly once
+                  console.warn(
+                    `[chat] session-missing tenant=${context.tenantId} thread=${target.conversationId} run=${runId} action=recreate`,
+                  );
+                  await clearConversationHermesSessionId(
+                    context.pool,
+                    ctx,
+                    target.conversationId,
+                    ensured.sessionId,
+                  );
+                  ensured = await ensureHermesSession(
+                    context.pool,
+                    ctx,
+                    target.conversationId,
+                    profile,
+                    null,
+                  );
+                  if (!ensured.sessionId) {
+                    throw new HermesError("Failed to recreate Hermes session.", 502);
+                  }
+                  for await (const delta of deps.hermes.streamSessionChat({
+                    profile,
+                    sessionId: ensured.sessionId,
+                    message: buildSessionMessage(true),
+                    timeoutMs: CHAT_TIMEOUT_MS,
+                  })) {
+                    emitDelta(delta);
+                  }
+                  usedSessionStream = true;
+                }
               }
             }
           }
-        }
 
-        if (!usedSessionStream) {
-          for await (const delta of deps.hermes.streamChat({
-            profile,
-            messages: hermesMessages,
-            timeoutMs: CHAT_TIMEOUT_MS,
-          })) {
-            emitDelta(delta);
+          if (!usedSessionStream) {
+            for await (const delta of deps.hermes.streamChat({
+              profile,
+              messages: hermesMessages,
+              timeoutMs: CHAT_TIMEOUT_MS,
+            })) {
+              emitDelta(delta);
+            }
+          }
+        } catch (err) {
+          if (err instanceof HermesQueuedError && err.runId && deps.hermes.streamRunEvents) {
+            for await (const delta of deps.hermes.streamRunEvents({
+              profile,
+              runId: err.runId,
+              timeoutMs: CHAT_TIMEOUT_MS,
+            })) {
+              emitDelta(delta);
+            }
+          } else {
+            throw err;
           }
         }
 
@@ -639,6 +659,23 @@ export function createThreadsHandlers(deps: {
           payload: { status: "completed" },
         });
       } catch (err) {
+        if (err instanceof HermesCancelledError) {
+          console.info(
+            `[chat] cancelled tenant=${context.tenantId} thread=${target.conversationId} run=${runId}`,
+          );
+          bus.emit(target.conversationId, {
+            id: randomUUID(),
+            spaceId: context.tenantId,
+            threadId: target.conversationId,
+            botId: target.employeeId,
+            seq: bus.nextSeq(target.conversationId),
+            type: "run.cancelled",
+            runId,
+            createdAt: new Date().toISOString(),
+            payload: { status: "cancelled" },
+          });
+          return;
+        }
         const message = err instanceof Error ? err.message : "Hermes request failed.";
         console.warn(
           `[chat] failed tenant=${context.tenantId} thread=${target.conversationId} run=${runId}`,

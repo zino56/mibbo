@@ -454,5 +454,161 @@ describe("HermesControlAdapter (Phase 1)", () => {
       await new Promise<void>((r) => sseServer.close(() => r()));
     }
   });
+
+  it("parses Hermes 0.23.6 { data: [...] } envelopes and handles malformed payloads safely", async () => {
+    const envServer: Server = createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/api/sessions") {
+        res.end(
+          JSON.stringify({
+            data: Array.from({ length: 12 }, (_, i) => ({ id: `s-${i + 1}`, title: `Session ${i + 1}` })),
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/skills") {
+        res.end(
+          JSON.stringify({
+            data: Array.from({ length: 54 }, (_, i) => ({ name: `skill-${i + 1}`, enabled: true })),
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/toolsets") {
+        res.end(
+          JSON.stringify({
+            data: Array.from({ length: 27 }, (_, i) => ({ name: `toolset-${i + 1}`, enabled: true })),
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/jobs") {
+        res.end(JSON.stringify({ unexpected: "not-an-array" }));
+        return;
+      }
+      res.end("{}");
+    });
+
+    await new Promise<void>((r) => envServer.listen(0, "127.0.0.1", () => r()));
+    const addr = envServer.address();
+    const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    try {
+      const gw = new HermesGatewayClient({
+        baseUrl: url,
+        apiKey: FAKE_KEY,
+        isExactDevelopment: true,
+      });
+      expect(await gw.listSessions()).toHaveLength(12);
+      expect(await gw.listSkills()).toHaveLength(54);
+      expect(await gw.listToolsets()).toHaveLength(27);
+      expect(await gw.listJobs()).toEqual([]);
+    } finally {
+      await new Promise<void>((r) => envServer.close(() => r()));
+    }
+  });
+
+  it("handles run.queued by throwing HermesQueuedError and continuing via /v1/runs/{id}/events", async () => {
+    const qServer: Server = createServer((req, res) => {
+      if (req.url === "/api/sessions/sess-q/chat/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("event: run.queued\n");
+        res.write(`data: ${JSON.stringify({ status: "queued", run_id: "run-q-1" })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (req.url === "/v1/runs/run-q-1/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("event: assistant.delta\n");
+        res.write(`data: ${JSON.stringify({ delta: "Queued " })}\n\n`);
+        res.write("event: assistant.delta\n");
+        res.write(`data: ${JSON.stringify({ delta: "resolved!" })}\n\n`);
+        res.write("event: run.completed\n");
+        res.write(`data: ${JSON.stringify({ status: "completed" })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (req.url === "/v1/runs/run-cancel/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("event: run.cancelled\n");
+        res.write(`data: ${JSON.stringify({ status: "cancelled" })}\n\n`);
+        res.end();
+        return;
+      }
+      if (req.url === "/v1/runs/run-fail/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("event: assistant.delta\n");
+        res.write(`data: ${JSON.stringify({ delta: "partial " })}\n\n`);
+        res.write("event: run.failed\n");
+        res.write(`data: ${JSON.stringify({ error: "boom" })}\n\n`);
+        res.end();
+        return;
+      }
+      if (req.url === "/v1/runs/run-drop/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.flushHeaders();
+        res.write("event: assistant.delta\n");
+        res.write(`data: ${JSON.stringify({ delta: "truncated" })}\n\n`);
+        setTimeout(() => res.socket?.destroy(), 15);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => qServer.listen(0, "127.0.0.1", () => r()));
+    const addr = qServer.address();
+    const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    try {
+      const gw = new HermesGatewayClient({
+        baseUrl: url,
+        apiKey: FAKE_KEY,
+        isExactDevelopment: true,
+      });
+
+      let caughtRunId: string | undefined;
+      try {
+        for await (const _ of gw.streamSessionChat({
+          profile: "",
+          sessionId: "sess-q",
+          message: "hi",
+        })) {
+          // noop
+        }
+      } catch (err) {
+        if (err && typeof err === "object" && "runId" in err) {
+          caughtRunId = (err as { runId?: string }).runId;
+        }
+      }
+      expect(caughtRunId).toBe("run-q-1");
+
+      const resumed: string[] = [];
+      for await (const d of gw.streamRunEvents({ runId: caughtRunId! })) {
+        resumed.push(d);
+      }
+      expect(resumed.join("")).toBe("Queued resolved!");
+
+      await expect(async () => {
+        for await (const _ of gw.streamRunEvents({ runId: "run-cancel" })) {
+          // noop
+        }
+      }).rejects.toThrow("Hermes run was cancelled.");
+
+      await expect(async () => {
+        for await (const _ of gw.streamRunEvents({ runId: "run-fail" })) {
+          // noop
+        }
+      }).rejects.toThrow("Hermes stream error.");
+
+      await expect(async () => {
+        for await (const _ of gw.streamRunEvents({ runId: "run-drop" })) {
+          // noop
+        }
+      }).rejects.toThrow("Hermes stream interrupted.");
+    } finally {
+      await new Promise<void>((r) => qServer.close(() => r()));
+    }
+  });
 });
 
