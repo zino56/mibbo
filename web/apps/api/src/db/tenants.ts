@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { ClientError } from "@mibbo/core";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { type TenantContext, withTenantTransaction, withUserTransaction } from "./rls.js";
 
 export type TenantRole = "owner" | "admin" | "member";
@@ -132,35 +132,62 @@ export async function verifyTenantMembership(
   });
 }
 
-/**
- * Lists members of the verified tenant inside a strict SET LOCAL app.tenant_id transaction.
- */
-export async function listTenantMembers(
+export function canManageTenant(role: TenantRole): boolean {
+  return role === "owner" || role === "admin";
+}
+
+// The active workspace can differ from the target. Authorize before setting
+// tenant context, then lock the membership so revocation cannot race the action.
+async function withAuthorizedTarget<T>(
   pool: Pool,
   ctx: TenantContext,
-): Promise<TenantMemberRecord[]> {
+  access: "read" | "manage",
+  action: (client: PoolClient, role: TenantRole) => Promise<T>,
+): Promise<T> {
+  const membership = await verifyTenantMembership(pool, ctx.userId, ctx.tenantId);
+  if (!membership || (access === "manage" && !canManageTenant(membership.role))) {
+    throw new ClientError("FORBIDDEN", "Workspace access denied.");
+  }
   return withTenantTransaction(pool, ctx, async (client) => {
+    const { rows } = await client.query<{ role: TenantRole }>(
+      'select role from tenant_members where tenant_id = $1 and user_id = $2 for share',
+      [ctx.tenantId, ctx.userId],
+    );
+    const role = rows[0]?.role;
+    if (!role || (access === "manage" && !canManageTenant(role))) {
+      throw new ClientError("FORBIDDEN", "Workspace access denied.");
+    }
+    return action(client, role);
+  });
+}
+
+export async function listTenantMembers(pool: Pool, ctx: TenantContext) {
+  return withAuthorizedTarget(pool, ctx, "read", async (client, role) => {
     const { rows } = await client.query<{
+      space_name: string;
       user_id: string;
       email: string;
       name: string;
       role: TenantRole;
       created_at: Date;
     }>(
-      `select tm."user_id", u."email", u."name", tm."role", tm."created_at"
+      `select t.name as space_name, tm."user_id", u."email", u."name", tm."role", tm."created_at"
        from "tenant_members" tm
+       join "tenants" t on t.id = tm.tenant_id
        join "user" u on u."id" = tm."user_id"
        where tm."tenant_id" = $1
        order by tm."created_at" asc`,
       [ctx.tenantId],
     );
-    return rows.map((r) => ({
+    const members: TenantMemberRecord[] = rows.map((r) => ({
       userId: r.user_id,
       email: r.email,
       name: r.name,
       role: r.role,
       joinedAt: r.created_at,
     }));
+    if (!rows[0]) throw new ClientError("FORBIDDEN", "Workspace access denied.");
+    return { members, spaceName: rows[0].space_name, canManage: canManageTenant(role) };
   });
 }
 
@@ -170,17 +197,13 @@ export async function listTenantMembers(
 export async function renameTenant(
   pool: Pool,
   ctx: TenantContext,
-  role: TenantRole,
   name: string,
 ): Promise<{ id: string; name: string }> {
-  if (role !== "owner" && role !== "admin") {
-    throw new ClientError("FORBIDDEN", "Only workspace owners or admins can rename a workspace.");
-  }
   const trimmed = name.trim();
   if (!trimmed || trimmed.length > 60) {
     throw new ClientError("BAD_REQUEST", "Workspace name must be between 1 and 60 characters.");
   }
-  return withTenantTransaction(pool, ctx, async (client) => {
+  return withAuthorizedTarget(pool, ctx, "manage", async (client) => {
     const { rows } = await client.query<{ id: string; name: string }>(
       `update "tenants"
        set "name" = $1, "updated_at" = CURRENT_TIMESTAMP

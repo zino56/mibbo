@@ -1,72 +1,47 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.js";
-import { runMigrations } from "./db/migrate.js";
-import { createPgPool } from "./db/pool.js";
+import { integrationEnabled, startTestDatabase, type TestDatabase } from "./testing/database.js";
 import { verifyRoleEnforcesRls, withTenantTransaction, withUserTransaction } from "./db/rls.js";
 import { createEmailSender, type AuthEmailMessage } from "./email.js";
 import { loadEnv } from "./env.js";
-
-const OWNER_DB_URL = process.env.MIGRATION_DATABASE_URL;
-const APP_DB_PASSWORD = process.env.MIBBO_APP_DB_PASSWORD;
-const APP_DB_URL =
-  process.env.DATABASE_URL ??
-  (APP_DB_PASSWORD
-    ? `postgresql://mibbo_app:${encodeURIComponent(APP_DB_PASSWORD)}@127.0.0.1:5432/mibbo`
-    : undefined);
-
-if (!OWNER_DB_URL) {
-  throw new Error(
-    "MIGRATION_DATABASE_URL environment variable is required to run security.test.ts",
-  );
-}
-if (!APP_DB_URL) {
-  throw new Error(
-    "DATABASE_URL or MIBBO_APP_DB_PASSWORD environment variable is required to run security.test.ts",
-  );
-}
 
 function extractCookieHeader(res: Response): string {
   const raw = res.headers.getSetCookie?.() ?? [];
   return raw.map((c) => c.split(";")[0]).join("; ");
 }
 
-describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
-  const ownerPool = createPgPool(OWNER_DB_URL, { max: 2 });
-  const appPool = createPgPool(APP_DB_URL, { max: 5 });
+describe.skipIf(!integrationEnabled)("Mibbo Phase 1 & Phase 2 Security Suite", () => {
+  let db: TestDatabase;
   const sentEmails: AuthEmailMessage[] = [];
 
-  const env = loadEnv({
-    NODE_ENV: "test",
-    DATABASE_URL: APP_DB_URL,
-    BETTER_AUTH_URL: "http://localhost:5174",
-    WEB_ORIGIN: "http://localhost:5174",
-    BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0001",
-    AUTH_RATE_LIMIT_ENABLED: "false",
-    REQUIRE_EMAIL_VERIFICATION: "false",
-    SIGNUPS_ENABLED: "true",
-    EMAIL_PROVIDER: "console",
-  });
-
-  const { app } = createApp({
-    env,
-    pool: appPool,
-    checkBreachedPasswords: false,
-    sendEmail: async (msg) => {
-      sentEmails.push(msg);
-    },
-  });
+  let app: ReturnType<typeof createApp>["app"];
 
   beforeAll(async () => {
-    await runMigrations(OWNER_DB_URL);
-    // Clean test data using ownerPool before running suite
-    await ownerPool.query(
-      'TRUNCATE TABLE "tenant_members", "tenants", "session", "account", "verification", "rateLimit", "user" CASCADE',
-    );
+    db = await startTestDatabase();
+    const env = loadEnv({
+      NODE_ENV: "test",
+      DATABASE_URL: db.appUrl,
+      BETTER_AUTH_URL: "http://localhost:5174",
+      WEB_ORIGIN: "http://localhost:5174",
+      BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0001",
+      AUTH_RATE_LIMIT_ENABLED: "false",
+      REQUIRE_EMAIL_VERIFICATION: "false",
+      SIGNUPS_ENABLED: "true",
+      EMAIL_PROVIDER: "console",
+    });
+
+    ({ app } = createApp({
+      env,
+      pool: db.appPool,
+      checkBreachedPasswords: false,
+      sendEmail: async (msg) => {
+        sentEmails.push(msg);
+      },
+    }));
   });
 
   afterAll(async () => {
-    await appPool.end();
-    await ownerPool.end();
+    await db?.close();
   });
 
   it("1-3. user can register, log in, maintain session, and log out", async () => {
@@ -131,7 +106,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
       }),
     });
     const cookie = extractCookieHeader(loginRes);
-    await ownerPool.query(
+    await db.ownerPool.query(
       `UPDATE "session" SET "expiresAt" = NOW() - INTERVAL '1 hour'`,
     );
     const expiredRes = await app.request("http://localhost:5174/api/tenants", {
@@ -143,7 +118,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
   it("6. rate limiting blocks excessive login attempts (429)", async () => {
     const rateEnv = loadEnv({
       NODE_ENV: "test",
-      DATABASE_URL: APP_DB_URL,
+      DATABASE_URL: db.appUrl,
       BETTER_AUTH_URL: "http://localhost:5174",
       WEB_ORIGIN: "http://localhost:5174",
       BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0001",
@@ -152,7 +127,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
     });
     const { app: rateApp } = createApp({
       env: rateEnv,
-      pool: appPool,
+      pool: db.appPool,
       checkBreachedPasswords: false,
       sendEmail: async () => undefined,
     });
@@ -180,7 +155,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
   it("7. unverified users follow REQUIRE_EMAIL_VERIFICATION policy", async () => {
     const verifyEnv = loadEnv({
       NODE_ENV: "test",
-      DATABASE_URL: APP_DB_URL,
+      DATABASE_URL: db.appUrl,
       BETTER_AUTH_URL: "http://localhost:5174",
       WEB_ORIGIN: "http://localhost:5174",
       BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0001",
@@ -190,7 +165,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
     });
     const { app: verifyApp } = createApp({
       env: verifyEnv,
-      pool: appPool,
+      pool: db.appPool,
       checkBreachedPasswords: false,
       sendEmail: async (msg) => {
         sentEmails.push(msg);
@@ -419,27 +394,27 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
   });
 
   it("12-13. queries without tenant context fail closed and mibbo_app cannot bypass RLS", async () => {
-    const role = await verifyRoleEnforcesRls(appPool);
+    const role = await verifyRoleEnforcesRls(db.appPool);
     expect(role.roleName).toBe("mibbo_app");
     expect(role.isSuperuser).toBe(false);
     expect(role.bypassRls).toBe(false);
 
     // Unscoped query on appPool (no SET LOCAL app.tenant_id / app.user_id) returns 0 rows
-    const tenantsRes = await appPool.query('SELECT * FROM "tenants"');
+    const tenantsRes = await db.appPool.query('SELECT * FROM "tenants"');
     expect(tenantsRes.rows).toHaveLength(0);
 
-    const membersRes = await appPool.query('SELECT * FROM "tenant_members"');
+    const membersRes = await db.appPool.query('SELECT * FROM "tenant_members"');
     expect(membersRes.rows).toHaveLength(0);
 
     // Unscoped INSERT into tenants fails RLS check
     await expect(
-      appPool.query(
+      db.appPool.query(
         `INSERT INTO "tenants" ("name", "slug", "created_by_user_id") VALUES ('Bypass', 'bypass', 'fake')`,
       ),
     ).rejects.toThrow();
 
     // mibbo_create_tenant rejects empty/whitespace name or slug (SQLSTATE 22023)
-    const client = await appPool.connect();
+    const client = await db.appPool.connect();
     try {
       await client.query("BEGIN");
       await client.query(`SELECT set_config('app.user_id', 'user-test', true)`);
@@ -453,13 +428,13 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
 
     // Scoped transaction only sees its own tenant.
     // FORCE RLS also applies to mibbo_owner, so resolve a tenant through a user context.
-    const { rows: users } = await ownerPool.query<{ id: string }>(
+    const { rows: users } = await db.ownerPool.query<{ id: string }>(
       'SELECT "id" FROM "user" WHERE "email" = $1',
       ["alice@example.com"],
     );
     const aliceUser = users[0]!;
     const allOwnerTenants = await withUserTransaction(
-      ownerPool,
+      db.ownerPool,
       aliceUser.id,
       async (client) =>
         (
@@ -470,7 +445,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
     );
     const target = allOwnerTenants[0]!;
     const scopedRows = await withTenantTransaction(
-      appPool,
+      db.appPool,
       { userId: target.created_by_user_id, tenantId: target.id },
       async (client) => (await client.query('SELECT id FROM "tenants"')).rows,
     );
@@ -505,7 +480,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
   it("15. SIGNUPS_ENABLED defaults to false and blocks uninvited signup with 403", async () => {
     const closedEnv = loadEnv({
       NODE_ENV: "test",
-      DATABASE_URL: APP_DB_URL,
+      DATABASE_URL: db.appUrl,
       BETTER_AUTH_URL: "http://localhost:5174",
       WEB_ORIGIN: "http://localhost:5174",
       BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0001",
@@ -515,7 +490,7 @@ describe("Mibbo Phase 1 & Phase 2 Security Suite", () => {
     });
     const { app: closedApp } = createApp({
       env: closedEnv,
-      pool: appPool,
+      pool: db.appPool,
       checkBreachedPasswords: false,
       sendEmail: async () => undefined,
     });

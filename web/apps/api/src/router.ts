@@ -7,6 +7,7 @@ import {
   type EmployeeRow,
 } from "./db/employees.js";
 import {
+  canManageTenant,
   createTenant,
   listTenantMembers,
   listUserTenants,
@@ -53,7 +54,7 @@ function toSpaceDto(
     name: t.name,
     isDefault: index === 0,
     hasContent: spaceBots.length > 0,
-    canRename: t.role === "owner" || t.role === "admin",
+    canRename: canManageTenant(t.role),
     canDelete: false,
     shared: false,
     hasGuests: false,
@@ -194,7 +195,6 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
       return renameTenant(
         context.pool,
         { userId: context.actor.userId, tenantId: input.spaceId },
-        context.tenantRole,
         input.name,
       );
     });
@@ -202,22 +202,20 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
   const spacesMembersList = os.spaces.members.list
     .use(requireTenant)
     .handler(async ({ context, input }) => {
-      const members = await listTenantMembers(poolOr(context.pool), {
+      const { members, spaceName, canManage } = await listTenantMembers(context.pool, {
         userId: context.actor.userId,
         tenantId: input.spaceId,
       });
-      const tenants = await listUserTenants(context.pool, context.actor.userId);
-      const current = tenants.find((t) => t.id === input.spaceId);
       return {
-        spaceName: current?.name ?? "Workspace",
+        spaceName,
         members: members.map((m) => ({
           userId: m.userId,
           name: m.name,
           email: m.email,
           image: null,
-          role: m.role === "owner" ? ("owner" as const) : ("member" as const),
+          role: m.role,
         })),
-        canManage: context.tenantRole === "owner" || context.tenantRole === "admin",
+        canManage,
       };
     });
 
@@ -233,7 +231,7 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
           name: t.name,
           defaultSpaceId: t.id,
           spaceIds: [t.id],
-          canManage: t.role === "owner" || t.role === "admin",
+          canManage: canManageTenant(t.role),
           role: t.role,
           memberCount: 1,
         })),
@@ -257,7 +255,6 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
       return renameTenant(
         context.pool,
         { userId: context.actor.userId, tenantId: input.organizationId },
-        context.tenantRole,
         input.name,
       );
     });
@@ -381,8 +378,4 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
     },
     threads,
   };
-}
-
-function poolOr<T>(p: T): T {
-  return p;
 }

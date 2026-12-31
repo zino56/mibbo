@@ -8,6 +8,7 @@
     "start": "node --enable-source-maps dist/index.js",
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
+    "test:integration": "vitest run --mode integration",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:setup-role": "tsx src/db/setup-role.ts"
   },

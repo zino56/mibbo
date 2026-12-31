@@ -116,7 +116,7 @@ export function createApp({
     if (!session || !session.actor.tenantId) {
       return c.json({ error: "Unauthorized" }, 401);
     }
-    const members = await listTenantMembers(pool, {
+    const { members } = await listTenantMembers(pool, {
       userId: session.actor.userId,
       tenantId: session.actor.tenantId,
     });
@@ -137,7 +137,6 @@ export function createApp({
     const updated = await renameTenant(
       pool,
       { userId: session.actor.userId, tenantId: session.actor.tenantId },
-      session.actor.tenantRole,
       name,
     );
     return c.json(updated);

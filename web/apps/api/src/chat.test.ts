@@ -2,8 +2,7 @@ import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.js";
 import { claimConversationHermesSessionId } from "./db/employees.js";
-import { runMigrations } from "./db/migrate.js";
-import { createPgPool } from "./db/pool.js";
+import { integrationEnabled, startTestDatabase, type TestDatabase } from "./testing/database.js";
 import { withTenantTransaction } from "./db/rls.js";
 import { loadEnv, validateHermesBaseUrl } from "./env.js";
 import { HermesError, HttpHermesRuntime } from "./hermes/runtime.js";
@@ -172,42 +171,33 @@ describe("HermesRuntime & URL validation (no DB required)", () => {
   });
 });
 
-const OWNER_DB_URL = process.env.MIGRATION_DATABASE_URL;
-const APP_DB_PASSWORD = process.env.MIBBO_APP_DB_PASSWORD;
-const APP_DB_URL =
-  process.env.DATABASE_URL ??
-  (APP_DB_PASSWORD
-    ? `postgresql://mibbo_app:${encodeURIComponent(APP_DB_PASSWORD)}@127.0.0.1:5432/mibbo`
-    : undefined);
-
 function extractCookieHeader(res: Response): string {
   const raw = res.headers.getSetCookie?.() ?? [];
   return raw.map((c) => c.split(";")[0]).join("; ");
 }
 
-describe.skipIf(!OWNER_DB_URL || !APP_DB_URL)("Chat RLS, Maya seeding & threads RPC", () => {
-  const ownerPool = createPgPool(OWNER_DB_URL!, { max: 2 });
-  const appPool = createPgPool(APP_DB_URL!, { max: 5 });
+describe.skipIf(!integrationEnabled)("Chat RLS, Maya seeding & threads RPC", () => {
+  let db: TestDatabase;
   let fakeHermes: Awaited<ReturnType<typeof startFakeHermesServer>>;
 
   beforeAll(async () => {
-    await runMigrations(OWNER_DB_URL!);
-    await ownerPool.query(
-      'TRUNCATE TABLE "messages", "conversations", "employees", "tenant_members", "tenants", "session", "account", "verification", "rateLimit", "user" CASCADE',
-    );
+    db = await startTestDatabase();
     fakeHermes = await startFakeHermesServer();
   });
 
   afterAll(async () => {
-    await fakeHermes?.close();
-    await appPool.end();
-    await ownerPool.end();
+    try {
+      await fakeHermes?.close();
+    } finally {
+      await db?.close();
+    }
   });
 
   it("enforces cross-tenant RLS on conversations & messages and streams Hermes reply in development", async () => {
+    const { appPool } = db;
     const devEnv = loadEnv({
       NODE_ENV: "development",
-      DATABASE_URL: APP_DB_URL,
+      DATABASE_URL: db.appUrl,
       BETTER_AUTH_URL: "http://localhost:5174",
       WEB_ORIGIN: "http://localhost:5174",
       BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0002",

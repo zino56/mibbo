@@ -2,19 +2,12 @@ import { createServer, type Server } from "node:http";
 import type { ProductEvent } from "@mibbo/contracts";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
-import { runMigrations } from "./db/migrate.js";
-import { createPgPool } from "./db/pool.js";
+import { integrationEnabled, startTestDatabase, type TestDatabase } from "./testing/database.js";
 import { withTenantTransaction } from "./db/rls.js";
 import { loadEnv } from "./env.js";
 
 const FAKE_HERMES_KEY = "hermes-test-secret-key-do-not-leak";
-const TEST_OWNER_DB_URL = process.env.TEST_MIGRATION_DATABASE_URL;
-const TEST_APP_DB_URL = process.env.TEST_DATABASE_URL;
 const BASE_URL = "http://localhost:5174";
-
-function databaseName(url: string): string {
-  return new URL(url).pathname.replace(/^\/+/, "");
-}
 
 type FakeReply = {
   first: string;
@@ -171,33 +164,17 @@ function userCreatedText(event: ProductEvent): string {
     .join("");
 }
 
-const isolatedDatabase =
-  Boolean(TEST_OWNER_DB_URL && TEST_APP_DB_URL) &&
-  databaseName(TEST_OWNER_DB_URL!) !== "mibbo" &&
-  databaseName(TEST_APP_DB_URL!) !== "mibbo";
-
-describe.skipIf(!isolatedDatabase)("isolated PostgreSQL threads.send regression", () => {
-  let ownerPool: ReturnType<typeof createPgPool>;
-  let appPool: ReturnType<typeof createPgPool>;
+describe.skipIf(!integrationEnabled)("isolated PostgreSQL threads.send regression", () => {
+  let db: TestDatabase;
   let fakeHermes: Awaited<ReturnType<typeof startFakeHermesServer>>;
   let app: ReturnType<typeof createApp>["app"];
 
   beforeAll(async () => {
-    expect(TEST_OWNER_DB_URL).toBeTruthy();
-    expect(TEST_APP_DB_URL).toBeTruthy();
-    if (databaseName(TEST_OWNER_DB_URL!) === "mibbo" || databaseName(TEST_APP_DB_URL!) === "mibbo") {
-      throw new Error("These tests require an isolated test database, never the mibbo database.");
-    }
-    await runMigrations(TEST_OWNER_DB_URL!);
-    ownerPool = createPgPool(TEST_OWNER_DB_URL!, { max: 2 });
-    appPool = createPgPool(TEST_APP_DB_URL!, { max: 5 });
-    await ownerPool.query(
-      'TRUNCATE TABLE "messages", "conversations", "employees", "tenant_members", "tenants", "session", "account", "verification", "rateLimit", "user" CASCADE',
-    );
+    db = await startTestDatabase();
     fakeHermes = await startFakeHermesServer();
     const env = loadEnv({
       NODE_ENV: "development",
-      DATABASE_URL: TEST_APP_DB_URL!,
+      DATABASE_URL: db.appUrl,
       BETTER_AUTH_URL: BASE_URL,
       WEB_ORIGIN: BASE_URL,
       BETTER_AUTH_SECRET: "test-secret-at-least-32-characters-long-0003",
@@ -211,16 +188,18 @@ describe.skipIf(!isolatedDatabase)("isolated PostgreSQL threads.send regression"
     });
     ({ app } = createApp({
       env,
-      pool: appPool,
+      pool: db.appPool,
       checkBreachedPasswords: false,
       sendEmail: async () => undefined,
     }));
   });
 
   afterAll(async () => {
-    await fakeHermes?.close();
-    await appPool?.end();
-    await ownerPool?.end();
+    try {
+      await fakeHermes?.close();
+    } finally {
+      await db?.close();
+    }
   });
 
   it("keeps one stored user message across live events, receipts, reconnect, refresh, and retries", async () => {
@@ -466,7 +445,7 @@ describe.skipIf(!isolatedDatabase)("isolated PostgreSQL threads.send regression"
     }
 
     const finalRows = await withTenantTransaction(
-      appPool,
+      db.appPool,
       { userId: boot.json.me.userId, tenantId: spaceId },
       async (client) =>
         client.query<{
