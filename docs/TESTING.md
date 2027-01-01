@@ -6,6 +6,9 @@ on Windows. Check `docker info --format "{{.OSType}}"` and confirm the
 context is local. Pre-pull with `docker pull postgres:16-alpine` on a cold
 machine to separate download delays from test timeouts.
 
+Operator regression tests use Python 3 (python on Windows, python3 on Linux)
+to run the profile initializer against temporary directories and a loopback fake.
+
 ## Iteration
 
 Run the smallest affected suite first. Examples from web/ follow.
