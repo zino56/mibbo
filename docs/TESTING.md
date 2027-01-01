@@ -12,7 +12,8 @@ Run the smallest affected suite first. Examples from web/ follow.
 
 ```sh
 pnpm --filter @mibbo/web test hold-to-talk
-pnpm --filter @mibbo/api test hermes-control
+pnpm --filter @mibbo/api test hermes-control operator/runtime
+pnpm --filter @mibbo/api exec vitest run --mode integration workspace-authorization
 pnpm --filter @mibbo/core exec vitest run --root ../.. packages/core/src/messages/events.test.ts
 pnpm --filter @mibbo/api check
 ```

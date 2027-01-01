@@ -17,5 +17,10 @@ lib/query/rpc.ts for requests and apps/api/src/app.ts for server composition.
    submits. Deployment-wide Hermes observation requires operator checks independent
    of workspace ownership.
 
+The [business runtime registry](HERMES_RUNTIMES.md) selects a dedicated
+loopback Gateway and named profile after tenant and employee resolution.
+Only the operator entry point manages Docker. The API reads bindings and
+checks Gateway policy. Personal Maya remains a development-only path.
+
 See [decisions](DECISIONS.md) for intended boundaries and [roadmap](ROADMAP.md)
 for missing capabilities. [References](REFERENCES.md) records UI provenance.

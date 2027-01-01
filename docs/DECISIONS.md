@@ -9,6 +9,7 @@
 - Keep catalog extraction explicit so production builds cannot rewrite translations.
 - Use the same disposable Docker harness locally and in CI. Independent fixtures
   allow real policy and session checks without sharing a database.
-- Plan per-business restricted Hermes environments before customer onboarding.
+- Use one restricted Gateway per business, separate named employee profiles
+  and mandatory sessions. [Operator provisioning](HERMES_RUNTIMES.md) owns lifecycle.
   Session identifiers cannot isolate tools or files. Start with reviewed drafts
   and manual delivery. Revisit infrastructure when measured demand warrants it.

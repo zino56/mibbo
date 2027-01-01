@@ -1,5 +1,8 @@
 # Release artifacts and deployment boundary
 
+For migration 007, runtime credentials and operator commands see
+[business runtime operations](HERMES_RUNTIMES.md).
+
 No automatic deployment. The pilot remains private. The live host, service
 paths, database revision and Hermes version need separate reconciliation.
 The historical setup notes describe owner testing only.
