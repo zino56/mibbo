@@ -44,7 +44,7 @@ describe("disposable database guard", () => {
     docker.mockReturnValueOnce(id).mockReturnValueOnce("0.0.0.0:5432").mockReturnValueOnce(id);
     await expect(startTestDatabase()).rejects.toThrow("loopback-only");
     expect(docker.mock.calls.map((call) => call[1])).toEqual([
-      expect.arrayContaining(["run", "--rm", "postgres:16"]),
+      expect.arrayContaining(["run", "--rm", "postgres:16-alpine"]),
       ["port", id, "5432/tcp"],
       ["stop", "--time", "5", id],
     ]);

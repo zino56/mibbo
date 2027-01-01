@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 5174",
-    "build": "lingui extract-template && cross-env NODE_ENV=production RAYON_NUM_THREADS=1 UV_THREADPOOL_SIZE=1 vite build",
+    "build": "cross-env LINGUI_CONFIG=../../lingui.config.ts NODE_ENV=production RAYON_NUM_THREADS=1 UV_THREADPOOL_SIZE=1 vite build",
     "preview": "vite preview",
     "check": "tsc --noEmit -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "i18n:extract": "lingui extract-template --config ../../lingui.config.ts"
   },
   "dependencies": {
     "@babel/core": "7.29.13",

@@ -10,7 +10,8 @@
     "test": "vitest run",
     "test:integration": "vitest run --mode integration",
     "db:migrate": "tsx src/db/migrate.ts",
-    "db:setup-role": "tsx src/db/setup-role.ts"
+    "db:setup-role": "tsx src/db/setup-role.ts",
+    "build": "node build.mjs"
   },
   "dependencies": {
     "@hono/node-server": "2.1.6",
@@ -28,7 +29,7 @@
     "@types/node": "^22.0.0",
     "@types/pg": "8.23.1",
     "typescript": "^5.8.3",
-    "vitest": "5.1.0"
+    "vitest": "5.1.0",
+    "esbuild": "0.28.2"
   }
 }
-

@@ -54,7 +54,7 @@ function docker(args: string[], input?: string, password?: string): string {
       env: password ? { ...process.env, POSTGRES_PASSWORD: password } : process.env,
     }).trim();
   } catch {
-    throw new Error(`Docker ${args[0]} failed. Check the local Linux engine and postgres:16 image.`);
+    throw new Error(`Docker ${args[0]} failed. Check the local Linux engine and postgres:16-alpine image.`);
   }
 }
 
@@ -77,7 +77,7 @@ export async function startTestDatabase(): Promise<TestDatabase> {
   const id = docker([
     "run", "--rm", "-d", "--label", "mibbo.disposable=" + fixture.marker,
     "--tmpfs", "/var/lib/postgresql/data", "-p", "127.0.0.1::5432",
-    "-e", "POSTGRES_PASSWORD", "postgres:16", "-c", "cluster_name=" + fixture.server,
+    "-e", "POSTGRES_PASSWORD", "postgres:16-alpine", "-c", "cluster_name=" + fixture.server,
   ], undefined, token());
   if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid Docker container ID.");
 
