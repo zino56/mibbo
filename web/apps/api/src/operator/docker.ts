@@ -54,9 +54,46 @@ function owned(run: Run, name: string, plan: string, kind = "container") {
   return true;
 }
 
+const grace = "45";
+
+// Inspect only identity, lifecycle and attachment metadata. Use the immutable
+// container ID for every mutation, including recovery after a failed start.
+function inspect(run: Run, ref: string, name: string, plan: string) {
+  const format = '{{.Id}}|{{.Name}}|{{index .Config.Labels "mibbo.plan"}}|{{.State.Status}}|{{.State.ExitCode}}|{{json .NetworkSettings.Networks}}|{{json .NetworkSettings.Ports}}';
+  const [id, actual, owner, status, exit, networks, ports] =
+    run(["container", "inspect", "--format", format, ref]).split("|");
+  if (!id || !/^[a-f0-9]{64}$/.test(id) || actual !== "/" + name || owner !== plan ||
+      (ref !== name && id !== ref) || !status || !networks || !ports)
+    throw new Error("Unowned Docker container");
+  return { id, status, exit, networks: JSON.parse(networks), ports: JSON.parse(ports) };
+}
+
+function attached(state: ReturnType<typeof inspect>, network: string, port: number) {
+  const bindings = state.ports?.["8642/tcp"];
+  return state.status === "running" && Object.keys(state.networks ?? {}).length === 1 &&
+    Boolean(state.networks[network]?.IPAddress) && bindings?.length === 1 &&
+    bindings[0].HostIp === "127.0.0.1" && bindings[0].HostPort === String(port);
+}
+
+function stop(run: Run, id: string, name: string, plan: string) {
+  const state = inspect(run, id, name, plan);
+  if (state.status === "running" || state.status === "restarting") {
+    run(["stop", "--time", grace, id]);
+    const stopped = inspect(run, id, name, plan);
+    if (stopped.status !== "exited") throw new Error("Container did not stop");
+    if (stopped.exit === "137") console.warn("Managed Gateway exited 137. Check shutdown and memory limits.");
+  }
+}
+
+function removeStopped(run: Run, id: string, name: string, plan: string) {
+  const state = inspect(run, id, name, plan);
+  if (!["created", "exited"].includes(state.status)) throw new Error("Container is not stopped");
+  run(["rm", id]); // No force, no volume removal, even if a concurrent start races us.
+}
+
 export function stopManaged(tenantId: string, plan: string, run = docker) {
   const name = "mibbo-" + tenantId;
-  if (owned(run, name, plan)) run(["stop", name]);
+  if (owned(run, name, plan)) stop(run, inspect(run, name, name, plan).id, name, plan);
 }
 
 export function prepare(m: Business, provider: string, model: string, run = docker, endpoint?: string) {
@@ -69,8 +106,8 @@ export function prepare(m: Business, provider: string, model: string, run = dock
   const label = "mibbo.plan=" + plan;
   const network = name + "-net";
   const exists = owned(run, name, plan);
-  if (!owned(run, network, plan, "network")) {
-    if (exists) throw new Error("Missing managed network");
+  const hadNetwork = owned(run, network, plan, "network");
+  if (!hadNetwork) {
     run(["network", "create", "--label", label, network]);
     if (!owned(run, network, plan, "network")) throw new Error("Network ownership failed");
   }
@@ -92,13 +129,36 @@ export function prepare(m: Business, provider: string, model: string, run = dock
       "--entrypoint", "/opt/hermes/.venv/bin/python", m.image, "-c", initialize],
       JSON.stringify({ verify: exists, baseUrl, employees: m.employees, primary: randomBytes(32).toString("hex"),
         provider, model: { provider: "openai", default: model } }));
-  if (!exists) {
-    run(["create", "--name", name, "--network", network, "--label", label, ...limits, "--user", "10000:10000",
+  let current = exists ? inspect(run, name, name, plan) : undefined;
+  if (current && attached(current, network, m.port)) return;
+
+  // Some engines retain a created container after bind failure, or even
+  // report it running with no published ports. Rebuild just that container.
+  if (current && (current.status === "created" || current.status === "running" || !hadNetwork)) {
+    stop(run, current.id, name, plan);
+    removeStopped(run, current.id, name, plan);
+    current = undefined;
+  }
+  if (!current) {
+    const id = run(["create", "--name", name, "--network", network, "--label", label, ...limits,
+      "--user", "10000:10000", "--init", "--stop-timeout", grace,
       "--restart", "unless-stopped", "--env", "HOME=/opt/data", "--publish", "127.0.0.1:" + m.port + ":8642",
       "--entrypoint", "/opt/hermes/.venv/bin/hermes", m.image, "gateway", "run"]);
+    current = inspect(run, id, name, plan);
   }
-  if (run(["container", "inspect", "--format", "{{.State.Running}}", name]) !== "true")
-    run(["start", name]);
+  if (!["created", "exited"].includes(current.status)) throw new Error("Unexpected managed container state");
+  try {
+    run(["start", current.id]);
+  } catch {
+    // Do not remove a container that actually started despite a CLI timeout.
+    removeStopped(run, current.id, name, plan);
+    throw new Error("Managed start failed. Check port availability and retry the same plan.");
+  }
+  if (!attached(inspect(run, current.id, name, plan), network, m.port)) {
+    stop(run, current.id, name, plan);
+    removeStopped(run, current.id, name, plan);
+    throw new Error("Missing managed network or port. Retry the same plan.");
+  }
 }
 
 export async function startManaged(m: Business) {
