@@ -1,3 +1,9 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { vi } from "vitest";
+import { businessGateway } from "./testing/business-gateway.js";
+import { health, provision, retire } from "./operator/provision.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
 import { withTenantTransaction } from "./db/rls.js";
@@ -9,6 +15,7 @@ const origin = "http://localhost:5174";
 type User = { id: string; cookie: string };
 
 describe.skipIf(!integrationEnabled)("workspace RPCs with real sessions and FORCE RLS", () => {
+  let dir: string;
   let db: TestDatabase;
   let app: ReturnType<typeof createApp>["app"];
   let alice: User;
@@ -43,8 +50,9 @@ describe.skipIf(!integrationEnabled)("workspace RPCs with real sessions and FORC
 
   beforeAll(async () => {
     db = await startTestDatabase();
+    dir = mkdtempSync(join(tmpdir(), "mibbo-runtime-"));
     const env = loadEnv({
-      NODE_ENV: "test", DATABASE_URL: db.appUrl, SIGNUPS_ENABLED: "true",
+      MIBBO_RUNTIME_DIR: dir, NODE_ENV: "test", DATABASE_URL: db.appUrl, SIGNUPS_ENABLED: "true",
       WEB_ORIGIN: origin, BETTER_AUTH_URL: origin,
       BETTER_AUTH_SECRET: "test-only-workspace-authorization-secret",
     });
@@ -76,7 +84,68 @@ describe.skipIf(!integrationEnabled)("workspace RPCs with real sessions and FORC
         [revoked, alice.id]));
   });
 
-  afterAll(async () => { await db?.close(); });
+  afterAll(async () => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    await db?.close();
+  });
+
+  it("isolates two businesses through real RPCs and disables retired or unsafe routes", async () => {
+    const x = await businessGateway(a);
+    const y = await businessGateway(b);
+    const start = vi.fn(async () => {});
+    try {
+      for (const g of [x, y]) writeFileSync(join(dir, g.m.tenantId + ".json"), JSON.stringify(g.m));
+      await expect(provision(db.appPool, x.m, start)).rejects.toThrow();
+      x.state.unsafe = true;
+      await expect(provision(db.ownerPool, x.m, start)).rejects.toThrow("Unsafe");
+      await expect(health(db.ownerPool, x.m)).rejects.toThrow();
+      x.state.unsafe = false;
+      const [first] = await provision(db.ownerPool, x.m, start);
+      expect(await provision(db.ownerPool, x.m, start)).toEqual([first]);
+      for (const conflict of [{ port: x.m.port }, { employees: x.m.employees }, { homeId: x.m.homeId }])
+        await expect(provision(db.ownerPool, { ...y.m, ...conflict }, start)).rejects.toThrow();
+      const [second] = await provision(db.ownerPool, y.m, start);
+      expect(start).not.toHaveBeenCalled();
+      const send = (tenant: string, botId: string, text: string) =>
+        rpc(alice, tenant, "threads/send", { botId, text, imageHandling: "confirm" });
+      expect((await send(a, second!, "wrong")).status).toBe(404);
+      expect((await send(a, first!, "alpha")).status).toBe(200);
+      expect((await send(b, second!, "beta")).status).toBe(200);
+      await vi.waitFor(() => {
+        expect(x.calls).toHaveLength(1);
+        expect(y.calls).toHaveLength(1);
+      }, { timeout: 5000 });
+      expect(x.calls[0]).toContain("/p/support/api/sessions/session-" + a + "/chat/stream");
+      expect(x.calls[0]).toContain("alpha");
+      expect(y.calls[0]).toContain("beta");
+      expect(y.calls[0]).not.toContain("alpha");
+      expect((await send(a, first!, "again")).status).toBe(200);
+      await vi.waitFor(() => expect(x.calls).toHaveLength(2));
+      await vi.waitFor(async () => {
+        const replies = await withTenantTransaction(db.appPool, { tenantId: a, userId: alice.id },
+          client => client.query("select blocks from messages where role='bot'"));
+        expect(replies.rows).toHaveLength(2);
+        expect(replies.rows[1].blocks[0].text).toBe("Answer");
+      }, { timeout: 5000 });
+      expect(x.state.creates).toBe(1);
+      x.state.unsafe = true;
+      expect((await send(a, first!, "blocked")).status).toBe(412);
+      x.state.unsafe = false;
+      x.state.sessions = false;
+      expect((await send(a, first!, "no fallback")).status).toBe(412);
+      x.state.sessions = true;
+      writeFileSync(join(dir, a + ".json"), JSON.stringify(y.m));
+      expect((await send(a, first!, "misrouted")).status).toBe(412);
+      expect(y.calls).toHaveLength(1);
+      await expect(retire(db.appPool, a)).rejects.toThrow();
+      await retire(db.ownerPool, a);
+      await retire(db.ownerPool, a);
+      await expect(provision(db.ownerPool, x.m, start)).rejects.toThrow();
+      expect((await send(a, first!, "retired")).status).toBe(412);
+      expect(x.calls).toHaveLength(2);
+      await health(db.ownerPool, y.m);
+    } finally { x.close(); y.close(); }
+  });
 
   it("returns roles and permissions for B independently of the active role in A", async () => {
     for (const user of [alice, admin]) {
