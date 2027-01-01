@@ -318,6 +318,7 @@ export function createMibboRouter(options: CreateMibboRouterOptions) {
   const threads = createThreadsHandlers({
     hermes,
     isExactDevelopment: env.isExactDevelopment,
+    runtimeDir: env.runtimeDir,
     hermesProfile: env.hermesProfile,
   });
 

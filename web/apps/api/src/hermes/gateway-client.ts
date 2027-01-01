@@ -139,6 +139,7 @@ export class HermesGatewayClient {
       if (options.body !== undefined) headers["Content-Type"] = "application/json";
 
       res = await fetch(url, {
+        redirect: "error",
         method: options.method ?? "GET",
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -413,6 +414,7 @@ export class HermesGatewayClient {
       };
       if (payload !== undefined) headers["Content-Type"] = "application/json";
       response = await fetch(url, {
+        redirect: "error",
         method,
         headers,
         body: payload !== undefined ? JSON.stringify(payload) : undefined,

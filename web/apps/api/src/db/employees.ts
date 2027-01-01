@@ -15,6 +15,7 @@ export interface EmployeeRow {
 
 export interface EmployeeChatTarget {
   employeeId: string;
+  employeeName: string;
   conversationId: string;
   hermesProfile: string;
   hermesSessionId: string | null;
@@ -35,7 +36,7 @@ export async function ensureSeededMaya(
 
   await withTenantTransaction(pool, ctx, async (client) => {
     const existing = await client.query<{ id: string }>(
-      `select "id" from "employees" limit 1`,
+      `select "id" from "employees" union all select tenant_id from business_runtimes limit 1`,
     );
     if (existing.rows.length > 0) return;
 
@@ -79,12 +80,13 @@ export async function getEmployeeChatTarget(
   return withTenantTransaction(pool, ctx, async (client) => {
     const { rows } = await client.query<{
       employee_id: string;
+      employee_name: string;
       conversation_id: string;
       hermes_profile: string;
       hermes_session_id: string | null;
       seq: number;
     }>(
-      `select e."id" as "employee_id", c."id" as "conversation_id",
+      `select e."id" as "employee_id", e.name as employee_name, c."id" as "conversation_id",
               e."hermes_profile", c."hermes_session_id", c."seq"
        from "employees" e
        join "conversations" c
@@ -96,6 +98,7 @@ export async function getEmployeeChatTarget(
     if (!row) return null;
     return {
       employeeId: row.employee_id,
+      employeeName: row.employee_name,
       conversationId: row.conversation_id,
       hermesProfile: row.hermes_profile,
       hermesSessionId: row.hermes_session_id,

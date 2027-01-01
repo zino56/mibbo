@@ -1,3 +1,4 @@
+import { resolveBusiness } from "../hermes/business.js";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { ProductEvent, ThreadMessage, ThreadSnapshot } from "@mibbo/contracts";
@@ -235,6 +236,7 @@ export function createThreadsHandlers(deps: {
   eventBus?: ThreadEventBus;
   rateLimiter?: SendRateLimiter;
   isExactDevelopment: boolean;
+  runtimeDir?: string;
   hermesProfile: string;
 }) {
   const bus = deps.eventBus ?? new ThreadEventBus();
@@ -254,6 +256,7 @@ export function createThreadsHandlers(deps: {
   };
 
   const ensureHermesSession = async (
+    hermes: HermesRuntime,
     pool: Pool,
     ctx: TenantContext,
     conversationId: string,
@@ -261,7 +264,7 @@ export function createThreadsHandlers(deps: {
     initialSessionId: string | null,
   ): Promise<{ sessionId: string | null; createdNow: boolean }> => {
     if (initialSessionId) return { sessionId: initialSessionId, createdNow: false };
-    if (!deps.hermes.createSession) return { sessionId: null, createdNow: false };
+    if (!hermes.createSession) return { sessionId: null, createdNow: false };
 
     const existingPromise = inFlightSessionCreate.get(conversationId);
     if (existingPromise) {
@@ -276,15 +279,15 @@ export function createThreadsHandlers(deps: {
 
       let candidateId: string;
       try {
-        const created = await deps.hermes.createSession!({
+        const created = await hermes.createSession!({
           profile,
           title: `Mibbo ${conversationId.slice(0, 8)}`,
         });
         candidateId = created.id;
       } catch (err) {
         if (err instanceof HermesError && err.statusCode === 404) {
-          const supported = deps.hermes.supportsSessions
-            ? await deps.hermes.supportsSessions(profile).catch(() => false)
+          const supported = hermes.supportsSessions
+            ? await hermes.supportsSessions(profile).catch(() => false)
             : false;
           if (!supported) {
             console.warn(
@@ -302,8 +305,8 @@ export function createThreadsHandlers(deps: {
         conversationId,
         candidateId,
       );
-      if (!claimed.won && deps.hermes.deleteSession) {
-        await deps.hermes
+      if (!claimed.won && hermes.deleteSession) {
+        await hermes
           .deleteSession({ profile, sessionId: candidateId })
           .catch(() => undefined);
       }
@@ -393,13 +396,6 @@ export function createThreadsHandlers(deps: {
       });
     }
 
-    const effectiveProfile = deps.hermesProfile.trim();
-    if (!deps.isExactDevelopment && !effectiveProfile) {
-      throw new ORPCError("PRECONDITION_FAILED", {
-        message: "Hermes profile is required outside development mode.",
-      });
-    }
-
     const ctx = { userId: context.actor.userId, tenantId: context.tenantId };
     const target = await resolveTarget(context.pool, ctx, input.botId);
 
@@ -415,7 +411,17 @@ export function createThreadsHandlers(deps: {
       if (existing) return replayReceipt(existing);
     }
 
+    const resolve = () => resolveBusiness(context.pool, ctx, target.employeeId, deps.runtimeDir);
+    const binding = await resolve().catch(() => {
+      throw new ORPCError("PRECONDITION_FAILED", { message: "Employee runtime unavailable." });
+    });
+    if (!binding && (!deps.isExactDevelopment || target.employeeName !== "Maya")) {
+      throw new ORPCError("PRECONDITION_FAILED", { message: "Employee provisioning required." });
+    }
     rateLimiter.check(context.actor.userId);
+    if (binding) await binding.check().catch(() => {
+      throw new ORPCError("PRECONDITION_FAILED", { message: "Employee runtime check failed." });
+    });
     const runId = randomUUID();
 
     let userMsg: StoredMessageRow;
@@ -504,7 +510,8 @@ export function createThreadsHandlers(deps: {
     // Serialize background Hermes turns per conversation so replies cannot interleave out of order.
     void serializeConversationSend(target.conversationId, async () => {
       let fullReply = "";
-      const profile = target.hermesProfile || effectiveProfile;
+      const profile = binding?.profile ?? (target.hermesProfile || deps.hermesProfile.trim());
+      const hermes = binding?.runtime ?? deps.hermes;
       const emitDelta = (delta: string) => {
         fullReply += delta;
         bus.emit(target.conversationId, {
@@ -532,9 +539,15 @@ export function createThreadsHandlers(deps: {
 
       try {
         try {
+          if (binding) {
+            const current = await resolve();
+            if (!current || current.profile !== profile) throw new Error("Employee disabled");
+            await current.check();
+          }
           let usedSessionStream = false;
-          if (deps.hermes.createSession && deps.hermes.streamSessionChat) {
+          if (hermes.createSession && hermes.streamSessionChat) {
             let ensured = await ensureHermesSession(
+              hermes,
               context.pool,
               ctx,
               target.conversationId,
@@ -544,7 +557,7 @@ export function createThreadsHandlers(deps: {
 
             if (ensured.sessionId) {
               try {
-                for await (const delta of deps.hermes.streamSessionChat({
+                for await (const delta of hermes.streamSessionChat({
                   profile,
                   sessionId: ensured.sessionId,
                   message: buildSessionMessage(ensured.createdNow),
@@ -557,8 +570,8 @@ export function createThreadsHandlers(deps: {
                 if (!(err instanceof HermesError && err.statusCode === 404) || fullReply.length > 0) {
                   throw err;
                 }
-                const supported = deps.hermes.supportsSessions
-                  ? await deps.hermes.supportsSessions(profile).catch(() => false)
+                const supported = hermes.supportsSessions
+                  ? await hermes.supportsSessions(profile).catch(() => false)
                   : true;
                 if (!supported) {
                   console.warn(
@@ -576,6 +589,7 @@ export function createThreadsHandlers(deps: {
                     ensured.sessionId,
                   );
                   ensured = await ensureHermesSession(
+                    hermes,
                     context.pool,
                     ctx,
                     target.conversationId,
@@ -585,7 +599,7 @@ export function createThreadsHandlers(deps: {
                   if (!ensured.sessionId) {
                     throw new HermesError("Failed to recreate Hermes session.", 502);
                   }
-                  for await (const delta of deps.hermes.streamSessionChat({
+                  for await (const delta of hermes.streamSessionChat({
                     profile,
                     sessionId: ensured.sessionId,
                     message: buildSessionMessage(true),
@@ -600,7 +614,8 @@ export function createThreadsHandlers(deps: {
           }
 
           if (!usedSessionStream) {
-            for await (const delta of deps.hermes.streamChat({
+            if (binding) throw new HermesError("Employee requires session support.");
+            for await (const delta of hermes.streamChat({
               profile,
               messages: hermesMessages,
               timeoutMs: CHAT_TIMEOUT_MS,
@@ -609,8 +624,8 @@ export function createThreadsHandlers(deps: {
             }
           }
         } catch (err) {
-          if (err instanceof HermesQueuedError && err.runId && deps.hermes.streamRunEvents) {
-            for await (const delta of deps.hermes.streamRunEvents({
+          if (err instanceof HermesQueuedError && err.runId && hermes.streamRunEvents) {
+            for await (const delta of hermes.streamRunEvents({
               profile,
               runId: err.runId,
               timeoutMs: CHAT_TIMEOUT_MS,
@@ -676,7 +691,7 @@ export function createThreadsHandlers(deps: {
           });
           return;
         }
-        const message = err instanceof Error ? err.message : "Hermes request failed.";
+        const message = binding ? "Employee runtime failed." : err instanceof Error ? err.message : "Hermes request failed.";
         console.warn(
           `[chat] failed tenant=${context.tenantId} thread=${target.conversationId} run=${runId}`,
         );

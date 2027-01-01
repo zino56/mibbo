@@ -16,6 +16,7 @@ export interface AppEnv {
   trustedProxies: string[];
   hermesBaseUrl: string;
   hermesApiKey: string;
+  runtimeDir?: string;
   hermesProfile: string;
   deploymentOperatorEmails: string[];
 }
@@ -91,6 +92,7 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
       .filter(Boolean),
     hermesBaseUrl,
     hermesApiKey: source.HERMES_API_KEY ?? "",
+    runtimeDir: source.MIBBO_RUNTIME_DIR,
     hermesProfile: (source.HERMES_PROFILE ?? "").trim(),
     deploymentOperatorEmails: (source.DEPLOYMENT_OPERATOR_EMAILS ?? "")
       .split(",")
