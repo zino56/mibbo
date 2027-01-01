@@ -94,7 +94,15 @@ describe("hold to talk", () => {
 
   function pointer(target: Element, type: string, clientY = 400) {
     act(() => {
-      target.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, clientY }));
+      target.dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          pointerId: 1,
+          pointerType: "touch",
+          button: 0,
+          clientY,
+        }),
+      );
     });
   }
 
@@ -127,6 +135,18 @@ describe("hold to talk", () => {
     expect(dictation.stop).toHaveBeenCalledWith("cancel");
     expect(onText).not.toHaveBeenCalled();
     expect(container?.textContent).toContain("Hold to talk, release to send");
+  });
+
+  it("discards an interrupted hold on pointer cancellation", () => {
+    const mic = button("Hold to talk");
+    pointer(mic, "pointerdown");
+    heard("interrupted");
+    act(() => vi.advanceTimersByTime(TAP_MS + 100));
+    pointer(mic, "pointercancel");
+    expect(dictation.stop).toHaveBeenCalledWith("cancel");
+    expect(dictation.submitHold).not.toHaveBeenCalled();
+    expect(onText).not.toHaveBeenCalled();
+    expect(container?.querySelector('[data-testid="hold-to-talk-strip"]')).toBeNull();
   });
 
   it("locks when the hold slides up, then sends only on Send", () => {
