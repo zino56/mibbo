@@ -9,6 +9,7 @@
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:integration": "vitest run --mode integration",
+    "runtime": "tsx src/operator/main.ts",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:setup-role": "tsx src/db/setup-role.ts",
     "build": "node build.mjs"

@@ -3,7 +3,7 @@ import { build } from "esbuild";
 
 rmSync("dist", { recursive: true, force: true });
 await build({
-  entryPoints: ["src/index.ts", "src/db/migrate.ts"],
+  entryPoints: ["src/index.ts", "src/db/migrate.ts", "src/operator/main.ts"],
   outbase: "src",
   outdir: "dist",
   bundle: true,
