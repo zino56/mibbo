@@ -58,8 +58,11 @@ describe("signup policy", () => {
     expect(isMessagingEmail("msg-1@messaging.invalid.example.com")).toBe(false);
   });
 
-  it("honors SIGNUPS_ENABLED", () => {
-    expect(signupsOpen(undefined)).toBe(true);
+  it("keeps signup closed unless SIGNUPS_ENABLED explicitly opts in", () => {
+    expect(signupsOpen(undefined)).toBe(false);
+    expect(signupsOpen("")).toBe(false);
+    expect(signupsOpen("unknown")).toBe(false);
+    expect(signupsOpen("1")).toBe(true);
     expect(signupsOpen("false")).toBe(false);
     expect(signupsOpen("0")).toBe(false);
     // An operator closing signups must not depend on lower case.
